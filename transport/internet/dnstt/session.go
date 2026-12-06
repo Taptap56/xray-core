@@ -37,8 +37,9 @@ type SessionConfig struct {
 	Pubkey    []byte // 32-byte Noise server public key (from 64 hex chars)
 	KCPWindow int    // 0 = 64 (DNSTT client default: QueueSize/2)
 	MTU       int    // 0 = computed from the domain (DNSTT client formula)
-	// RecordType: "", "otomatis", "txt" = TXT; "null" = NULL.
-	// Anything else is rejected by NewSession (v1.1.3).
+	// RecordType: "", "otomatis", "txt" = TXT; "null" = NULL;
+	// "1f"/"svcb" = SVCB (TYPE 64); "https"/"1ft2" = HTTPS
+	// (TYPE 65). Anything else is rejected by NewSession.
 	RecordType string
 }
 
@@ -62,6 +63,29 @@ func dnsNameCapacity(domain Name) int {
 	capacity = capacity * 63 / 64
 	capacity = capacity * 5 / 8
 	return capacity
+}
+
+// recordTypeCode maps a record-type name to its DNS RR type code.
+// Unit-testable; NewSession calls it. "otomatis"/"auto" map to TXT
+// here — the TXT-then-NULL probe is the outbound's job, not this
+// function's. "1f"/"svcb" map to TYPE 64 (SVCB) and "https"/"1ft2"
+// map to TYPE 65 (HTTPS): decompile 1FTunnel v0.7.23 membuktikan
+// 1F/1FT2 hanya label tampilan — yang ada SVCB dan HTTPS.
+// (Port dari sing-box/mihomo fork, TB v1.0.120, TaptapApp-Go
+// v1.0.16/v1.0.25.)
+func recordTypeCode(recordType string) (uint16, error) {
+	switch strings.ToLower(strings.TrimSpace(recordType)) {
+	case "", "otomatis", "auto", "txt":
+		return RRTypeTXT, nil
+	case "null":
+		return RRTypeNULL, nil
+	case "1f", "svcb":
+		return RRTypeSVCB, nil
+	case "https", "1ft2":
+		return RRTypeHTTPS, nil
+	default:
+		return 0, fmt.Errorf("slowdns: unsupported record type %q (want txt, null, 1f, https or 1ft2)", recordType)
+	}
 }
 
 // NewSession builds and handshakes a DNSTT session. transport is the
@@ -92,16 +116,15 @@ func NewSession(transport net.PacketConn, remote net.Addr, cfg SessionConfig) (*
 		window = QueueSize / 2
 	}
 
-	// v1.1.3: record type — TXT default, NULL untuk server yang hanya
-	// menjawab NULL (terbukti di HTTP Custom untuk akun contoh).
-	recordType := uint16(RRTypeTXT)
-	switch strings.ToLower(strings.TrimSpace(cfg.RecordType)) {
-	case "", "otomatis", "auto", "txt":
-		recordType = RRTypeTXT
-	case "null":
-		recordType = RRTypeNULL
-	default:
-		return nil, fmt.Errorf("slowdns: unsupported record type %q (want txt or null)", cfg.RecordType)
+	// Record type — TXT default, NULL untuk server yang hanya
+	// menjawab NULL (terbukti di HTTP Custom untuk akun contoh),
+	// SVCB (TYPE 64) untuk 1F, HTTPS (TYPE 65) untuk 1FT2
+	// (decompile 1FTunnel v0.7.23: 1F/1FT2 hanya label tampilan;
+	// yang ada SVCB dan HTTPS — port dari sing-box/mihomo fork,
+	// TB v1.0.120, TaptapApp-Go v1.0.16/v1.0.25).
+	recordType, err := recordTypeCode(cfg.RecordType)
+	if err != nil {
+		return nil, err
 	}
 
 	pconn := NewDNSPacketConnWithRecordType(transport, remote, domain, recordType)

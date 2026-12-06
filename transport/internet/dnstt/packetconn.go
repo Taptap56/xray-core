@@ -57,7 +57,8 @@ type DNSPacketConn struct {
 	clientID ClientID
 	domain   Name
 	// recordType is the DNS RR type for tunnel queries/responses
-	// (TXT default, NULL for servers that only answer NULL).
+	// (TXT default, NULL for servers that only answer NULL,
+	// SVCB/TYPE 64 for 1F, HTTPS/TYPE 65 for 1FT2).
 	recordType uint16
 	// Sending on pollChan permits sendLoop to send an empty polling query.
 	// sendLoop also does its own polling according to a time schedule.
@@ -77,9 +78,14 @@ func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain Name) *DNS
 }
 
 // NewDNSPacketConnWithRecordType is NewDNSPacketConn with an explicit
-// record type (RRTypeTXT or RRTypeNULL; anything else falls back to TXT).
+// record type (RRTypeTXT, RRTypeNULL, RRTypeSVCB or RRTypeHTTPS;
+// anything else falls back to TXT).
+// (1F/1FT2: SVCB/HTTPS diterima — port dari sing-box/mihomo fork,
+// TB v1.0.120, TaptapApp-Go v1.0.16. Sebelumnya hanya NULL yang
+// lolos; 64/65 diam-diam jatuh ke TXT, jadi query HTTPS/SVCB
+// tidak pernah terkirim.)
 func NewDNSPacketConnWithRecordType(transport net.PacketConn, addr net.Addr, domain Name, recordType uint16) *DNSPacketConn {
-	if recordType != RRTypeNULL {
+	if recordType != RRTypeNULL && recordType != RRTypeHTTPS && recordType != RRTypeSVCB {
 		recordType = RRTypeTXT
 	}
 	// Generate a new random ClientID.
@@ -106,9 +112,15 @@ func NewDNSPacketConnWithRecordType(transport net.PacketConn, addr net.Addr, dom
 
 // dnsResponsePayload extracts the downstream payload of a DNS response.
 // For TXT, payload is TXT-DATA (character-strings concatenated). For NULL,
-// payload is the raw RDATA bytes (no TXT decoding). It returns nil if the
-// message doesn't pass format checks, or if the name in its Question entry
-// is not a subdomain of domain.
+// payload is the raw RDATA bytes (no TXT decoding). For HTTPS/SVCB,
+// payload is the DNSTT payload carried in the 0xff00 SvcParam value
+// of the HTTPS/SVCB RDATA (see DecodeRDataHTTPS; an HTTPS/SVCB
+// record without that param, or with a value that parses as
+// neither segment shape, is not tunnel data and is rejected). It
+// returns nil if the message doesn't pass format checks, or if the
+// name in its Question entry is not a subdomain of domain.
+// (1F/1FT2: cabang HTTPS/SVCB — port dari sing-box/mihomo fork,
+// TB v1.0.120, TaptapApp-Go v1.0.16.)
 func dnsResponsePayload(resp *Message, domain Name, recordType uint16) []byte {
 	if resp.Flags&0x8000 != 0x8000 {
 		// QR != 1, this is not a response.
@@ -135,6 +147,32 @@ func dnsResponsePayload(resp *Message, domain Name, recordType uint16) []byte {
 		}
 		// NULL RDATA is raw binary: no TXT character-string decoding.
 		return answer.Data
+	}
+	if recordType == RRTypeHTTPS {
+		if answer.Type != RRTypeHTTPS {
+			return nil
+		}
+		// HTTPS RDATA is NOT raw tunnel data and NOT TXT: the
+		// payload rides in the 0xff00 SvcParam value (see
+		// DecodeRDataHTTPS). Anything else-shaped is rejected.
+		payload, err := DecodeRDataHTTPS(answer.Data)
+		if err != nil {
+			return nil
+		}
+		return payload
+	}
+	if recordType == RRTypeSVCB {
+		if answer.Type != RRTypeSVCB {
+			return nil
+		}
+		// SVCB RDATA has the same shape as HTTPS (SvcPriority +
+		// TargetName + SvcParam 0xff00); the payload is decoded
+		// the same way (see DecodeRDataSVCB).
+		payload, err := DecodeRDataSVCB(answer.Data)
+		if err != nil {
+			return nil
+		}
+		return payload
 	}
 	if answer.Type != RRTypeTXT {
 		return nil

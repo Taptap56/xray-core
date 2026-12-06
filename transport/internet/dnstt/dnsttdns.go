@@ -51,6 +51,20 @@ const (
 	// v1.1.3: NULL dipakai server tertentu (hanya NULL yang konek di
 	// HTTP Custom untuk akun contoh) — RDATA-nya biner mentah, bukan TXT.
 	RRTypeNULL = 10
+	// https://www.rfc-editor.org/rfc/rfc9460 (SVCB/HTTPS, TYPE 65).
+	// 1FT2 = HTTPS: server menjawab HTTPS record yang RDATA-nya =
+	// SvcPriority(1) + TargetName(".") + satu SvcParam kunci 0xff00
+	// yang nilainya = rangkaian [u16BE panjang][segmen KCP] TANPA
+	// marker 0x01 (bentuk stok/AutoSC — pcap 1FTunnel v0.7.23 ke
+	// Feristore 2026-12-02; marker 0x01 itu bentuk KHUSUS HC,
+	// bukan syarat). DecodeRDataHTTPS di bawah menerima keduanya.
+	// Port dari sing-box/mihomo fork (TB v1.0.120, TaptapApp-Go
+	// v1.0.16/v1.0.25): 1F = SVCB (TYPE 64), 1FT2 = HTTPS (TYPE 65).
+	RRTypeHTTPS = 65
+	// https://www.rfc-editor.org/rfc/rfc9460 (SVCB, TYPE 64).
+	// 1F = SVCB. RDATA SVCB sama bentuknya dengan HTTPS
+	// (SvcPriority + TargetName + SvcParam 0xff00).
+	RRTypeSVCB = 64
 	// https://tools.ietf.org/html/rfc6891#section-6.1.1
 	RRTypeOPT = 41
 
@@ -576,4 +590,142 @@ func EncodeRDataTXT(p []byte) []byte {
 	buf.WriteByte(byte(len(p)))
 	buf.Write(p)
 	return buf.Bytes()
+}
+
+// httpsSvcParamTunnelData is the SvcParam key the tunnel server uses
+// to carry the DNSTT payload in an HTTPS/SVCB RDATA (RFC 9460
+// SvcParam key 0xff00, a private-use key).
+const httpsSvcParamTunnelData = 0xff00
+
+// httpsTunnelDataMarker is the 0x01 marker byte of the HC/RX legacy
+// shape of the 0xff00 SvcParam value (0x01 + length-prefixed KCP
+// segments). It is NOT a requirement: the stock/AutoSC shape
+// (1FTunnel 1F/1FT2, Feristore) carries the segments directly,
+// with no marker — Decode must not require it.
+const httpsTunnelDataMarker = 0x01
+
+// validDNSTTSegments reports whether b is a whole number of
+// length-prefixed DNSTT segments ([u16BE length][data] repeated)
+// that consume b exactly. Used to tell the HC/RX shape (0x01
+// marker + segments) apart from the stock/AutoSC shape
+// (segments directly, no marker): a value whose first byte is
+// 0x01 is a marker only when the rest parses as segments.
+func validDNSTTSegments(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for len(b) > 0 {
+		if len(b) < 2 {
+			return false
+		}
+		n := int(binary.BigEndian.Uint16(b[0:2]))
+		b = b[2:]
+		if len(b) < n {
+			return false
+		}
+		b = b[n:]
+	}
+	return true
+}
+
+// DecodeRDataHTTPS decodes the RDATA of a TYPE 65 (HTTPS) resource
+// record carrying DNSTT payload, and returns that payload (the
+// length-prefixed KCP segments).
+// Two shapes are accepted:
+//   - stock/AutoSC (1FTunnel 1FT2, Feristore): the 0xff00 SvcParam
+//     value IS the segment stream directly, no marker byte.
+//   - HC/RX legacy: the value starts with a 0x01 marker byte,
+//     stripped only when the remainder parses as segments (or is
+//     empty = poll); a value that merely starts with 0x01 but
+//     does not parse that way is read as segments directly.
+//
+// An empty 0xff00 value means an empty payload. It returns an
+// error unless the RDATA is exactly: SvcPriority (2 bytes) +
+// TargetName (DNS name, no compression) + one or more SvcParams
+// (key + length + value), one of which has key 0xff00. A genuine
+// HTTPS record for a normal service (no 0xff00 param, or a value
+// that parses as neither shape) is rejected, not misread as
+// tunnel data.
+//
+// https://www.rfc-editor.org/rfc/rfc9460#section-2.2
+// (Port dari sing-box/mihomo fork, TB v1.0.120, TaptapApp-Go
+// v1.0.16/v1.0.25.)
+func DecodeRDataHTTPS(p []byte) ([]byte, error) {
+	if len(p) < 2 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	// SvcPriority (2 bytes); nilainya tidak dipakai tunnel.
+	p = p[2:]
+	// TargetName: rangkaian label diakhiri label panjang 0.
+	// Pointer kompresi (0xc0) tidak didukung di sini: pointer di
+	// RDATA merujuk offset pesan DNS, bukan offset RDATA — dan
+	// server tunnel selalu mengirim "." (satu byte 0x00).
+	for {
+		if len(p) == 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		n := int(p[0])
+		if n&0xc0 != 0 {
+			return nil, fmt.Errorf("https rdata: compressed target name not supported")
+		}
+		p = p[1:]
+		if n == 0 {
+			break
+		}
+		if len(p) < n {
+			return nil, io.ErrUnexpectedEOF
+		}
+		p = p[n:]
+	}
+	// SvcParams: key(2) + length(2) + value, sampai RDATA habis.
+	var tunnel []byte
+	found := false
+	for len(p) > 0 {
+		if len(p) < 4 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		key := binary.BigEndian.Uint16(p[0:2])
+		n := int(binary.BigEndian.Uint16(p[2:4]))
+		p = p[4:]
+		if len(p) < n {
+			return nil, io.ErrUnexpectedEOF
+		}
+		value := p[:n]
+		p = p[n:]
+		if key == httpsSvcParamTunnelData && !found {
+			found = true
+			tunnel = value
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("https rdata: no 0xff00 svcparam")
+	}
+	if len(tunnel) == 0 {
+		// Value kosong = payload kosong (bentuk asli tanpa marker).
+		return nil, nil
+	}
+	if tunnel[0] == httpsTunnelDataMarker {
+		// Bentuk HC/RX lama: 0x01 + segmen. Strip hanya bila
+		// sisanya ter-parse sebagai segmen (atau kosong = poll);
+		// kalau tidak, 0x01 itu awal segmen bentuk asli.
+		rest := tunnel[1:]
+		if len(rest) == 0 || validDNSTTSegments(rest) {
+			return rest, nil
+		}
+	}
+	if validDNSTTSegments(tunnel) {
+		return tunnel, nil
+	}
+	return nil, fmt.Errorf("https rdata: tunnel data is not length-prefixed segments")
+}
+
+// DecodeRDataSVCB decodes the RDATA of a TYPE 64 (SVCB) resource
+// record carrying DNSTT payload. SVCB RDATA has the same shape
+// as HTTPS (RFC 9460): SvcPriority + TargetName + SvcParams,
+// and the tunnel server carries the payload in the 0xff00
+// SvcParam, with no 0x01 marker (stock/AutoSC shape, 1F).
+// Identical to DecodeRDataHTTPS; kept as a separate name so the
+// SVCB branch reads as SVCB.
+func DecodeRDataSVCB(p []byte) ([]byte, error) {
+	return DecodeRDataHTTPS(p)
 }

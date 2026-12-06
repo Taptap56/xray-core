@@ -68,7 +68,8 @@ func NewDialer(ns, pubkeyHex, resolver string, kcpWindow int) (*Dialer, error) {
 }
 
 // NewDialerWithRecordType is NewDialer with an explicit DNS record
-// type ("txt" or "null"; anything else is rejected at session time).
+// type ("txt", "null", "1f"/"svcb" or "https"/"1ft2"; anything else
+// is rejected at session time by recordTypeCode).
 func NewDialerWithRecordType(ns, pubkeyHex, resolver string, kcpWindow int, recordType string) (*Dialer, error) {
 	ns = strings.TrimSpace(ns)
 	if ns == "" {
