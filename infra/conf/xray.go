@@ -237,18 +237,6 @@ type OutboundDetourConfig struct {
 	TargetStrategy string           `json:"targetStrategy"`
 }
 
-func requiresTransportSecurity(address *Address) bool {
-	if address == nil || address.Address == nil {
-		return true
-	}
-	if address.Family().IsIP() {
-		ip := address.IP()
-		return !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast()
-	}
-	domain := strings.TrimSuffix(strings.ToLower(address.Domain()), ".")
-	return !geodata.GetPrivateDomainMatcher().MatchAny(domain)
-}
-
 func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *proxyman.SenderConfig) error {
 	if senderSettings.StreamSettings != nil && senderSettings.StreamSettings.GetSecurityType() != "" {
 		return nil
@@ -263,14 +251,20 @@ func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *pr
 		// server port; upstream's check rejects exactly that pattern.
 		// The UUID is already sent in the clear to the same edge through
 		// sing-box/mihomo, so this does not add new exposure for this
-		// user. Trojan keeps the upstream check (see below).
+		// user. Trojan is allowed the same way below.
 		return nil
 	}
 
-	if tjCfg, ok := rawConfig.(*TrojanClientConfig); ok {
-		if requiresTransportSecurity(tjCfg.Servers[0].Address) {
-			return errors.New("trojan without TLS is prohibited unless the server address is a private IP or domain")
-		}
+	if _, ok := rawConfig.(*TrojanClientConfig); ok {
+		// TAPTAP-FORK: Trojan without TLS to a public address is
+		// intentionally allowed here, same as VLESS above, diverging
+		// from upstream PR #6303. The user's Trojan entries run plain
+		// WS without TLS on the server port (e.g. coba1-slowdns:
+		// idbiz3.feristore.my.id:80, SlowDNS); upstream's check
+		// rejects exactly that pattern. The password is already sent
+		// in the clear to the same edge through sing-box/mihomo, so
+		// this does not add new exposure for this user.
+		return nil
 	}
 
 	return nil
