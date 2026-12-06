@@ -254,13 +254,17 @@ func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *pr
 		return nil
 	}
 
-	if vlessCfg, ok := rawConfig.(*VLessOutboundConfig); ok {
-		if vlessCfg.Encryption != "" && vlessCfg.Encryption != "none" {
-			return nil
-		}
-		if requiresTransportSecurity(vlessCfg.Address) {
-			return errors.New("vless without TLS or other encryption is prohibited unless the server address is a private IP or domain")
-		}
+	if _, ok := rawConfig.(*VLessOutboundConfig); ok {
+		// TAPTAP-FORK: VLESS without TLS/encryption to a public address is
+		// intentionally allowed here, diverging from upstream PR #6303
+		// ("Forbid unencrypted outbounds on public Internet for VLESS and
+		// Trojan"). The user runs plain-WS VLESS entries behind Cloudflare
+		// edge IPs (e.g. 104.17.3.81) where TLS is not available on the
+		// server port; upstream's check rejects exactly that pattern.
+		// The UUID is already sent in the clear to the same edge through
+		// sing-box/mihomo, so this does not add new exposure for this
+		// user. Trojan keeps the upstream check (see below).
+		return nil
 	}
 
 	if tjCfg, ok := rawConfig.(*TrojanClientConfig); ok {
