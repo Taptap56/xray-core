@@ -29,9 +29,10 @@ import (
 )
 
 // SessionConfig configures one DNSTT session. Resolver is a UDP DNS
-// address (host:port, default 8.8.8.8:53). DoH/DoT are NOT supported by
-// this session builder in v1: a resolver that looks like a URL is
-// rejected by the adapter before it gets here.
+// address (host:port, default 8.8.8.8:53); DoH/DoT resolvers are
+// served by the transport the dialer builds (HTTPPacketConn /
+// TLSPacketConn), so this builder never sees a URL — the transport
+// already speaks the right protocol by the time it gets here.
 type SessionConfig struct {
 	Domain    string // tunnel domain, e.g. t.example.com
 	Pubkey    []byte // 32-byte Noise server public key (from 64 hex chars)
@@ -41,6 +42,11 @@ type SessionConfig struct {
 	// "1f"/"svcb" = SVCB (TYPE 64); "https"/"1ft2" = HTTPS
 	// (TYPE 65). Anything else is rejected by NewSession.
 	RecordType string
+	// ReplyTimeout bounds the Noise-handshake wait for this
+	// session attempt. 0 means the legacy 60 s. The dialer sets
+	// 8 s where 1FTunnel passes -reply-timeout 8s (UDP +
+	// AAAA/SVCB/HTTPS) and for every AUTO-probe attempt.
+	ReplyTimeout time.Duration
 }
 
 // Session is one shared DNSTT tunnel session.
@@ -146,7 +152,11 @@ func NewSession(transport net.PacketConn, remote net.Addr, cfg SessionConfig) (*
 	}
 	// Bound the handshake; clear the deadline once the session is up so
 	// long-lived streams are not killed by it.
-	_ = kcpConn.SetDeadline(time.Now().Add(60 * time.Second))
+	handshakeTimeout := 60 * time.Second
+	if cfg.ReplyTimeout > 0 {
+		handshakeTimeout = cfg.ReplyTimeout
+	}
+	_ = kcpConn.SetDeadline(time.Now().Add(handshakeTimeout))
 	noiseConn, err := NewNoiseClient(kcpConn, cfg.Pubkey)
 	if err != nil {
 		cleanup()

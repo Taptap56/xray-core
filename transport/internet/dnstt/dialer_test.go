@@ -61,58 +61,88 @@ func TestDialContextRespectsContext(t *testing.T) {
 	}
 }
 
-// TestParseResolver proves a user-typed resolver is normalised before
-// the session is established. The standard SlowDNS forms — bare host,
-// host:port and udp:// — all work; a scheme form used to reach
-// establish() verbatim, where SplitHostPort/ResolveUDPAddr choke on
-// the "://", so a filled resolver could never connect while an empty
-// one (default 1.1.1.1:53) worked. DoH/DoT schemes (https://, tls://,
-// dot://) are rejected with a clear error: the dialer is UDP-only and
-// silently treating one as plain UDP would mislead the user.
-func TestParseResolver(t *testing.T) {
+// TestParseResolverSpec proves a user-typed resolver is normalised
+// before the session is established. The standard SlowDNS forms —
+// bare host, host:port and udp:// — all work, as does a
+// comma-separated list of UDP resolvers (1FTunnel "auto" passes
+// every device DNS at once). DoH (https://) and DoT (tls://,
+// dot://) are accepted as their own transports now (fix12): a
+// scheme form used to reach establish() verbatim, where
+// SplitHostPort/ResolveUDPAddr choke on the "://", so a filled
+// resolver could never connect while an empty one (default
+// 1.1.1.1:53) worked. tcp:// is still rejected: the fork has no
+// TCP DNS transport.
+func TestParseResolverSpec(t *testing.T) {
 	cases := []struct {
 		in      string
-		host    string
-		port    string
+		kind    resolverKind
+		addrs   []string
+		url     string
 		wantErr bool
 	}{
-		{"", "1.1.1.1", "53", false},
-		{"1.1.1.1", "1.1.1.1", "53", false},
-		{"1.1.1.1:53", "1.1.1.1", "53", false},
-		{"8.8.8.8", "8.8.8.8", "53", false},
-		{"8.8.8.8:53", "8.8.8.8", "53", false},
-		{"8.8.8.8:5353", "8.8.8.8", "5353", false},
-		{"udp://1.1.1.1:53", "1.1.1.1", "53", false},
-		{"udp://1.1.1.1", "1.1.1.1", "53", false},
-		{"UDP://1.1.1.1:53", "1.1.1.1", "53", false},
-		{"udp://1.1.1.1:53/", "1.1.1.1", "53", false},
-		{"1.1.1.1:53?x=1", "1.1.1.1", "53", false},
-		{"[::1]:53", "::1", "53", false},
-		{"tcp://1.1.1.1:53", "", "", true},
-		{"https://1.1.1.1/dns-query", "", "", true},
-		{"https://dns.google/dns-query", "", "", true},
-		{"tls://1.1.1.1", "", "", true},
-		{"dot://8.8.8.8:853", "", "", true},
-		{"garbage:notaport", "", "", true},
-		{"1.1.1.1:0", "", "", true},
-		{"1.1.1.1:99999", "", "", true},
-		{"://", "", "", true},
-		{":53", "", "", true},
+		{"", resolverUDP, []string{"1.1.1.1:53"}, "", false},
+		{"1.1.1.1", resolverUDP, []string{"1.1.1.1:53"}, "", false},
+		{"1.1.1.1:53", resolverUDP, []string{"1.1.1.1:53"}, "", false},
+		{"8.8.8.8", resolverUDP, []string{"8.8.8.8:53"}, "", false},
+		{"8.8.8.8:53", resolverUDP, []string{"8.8.8.8:53"}, "", false},
+		{"8.8.8.8:5353", resolverUDP, []string{"8.8.8.8:5353"}, "", false},
+		{"udp://1.1.1.1:53", resolverUDP, []string{"1.1.1.1:53"}, "", false},
+		{"udp://1.1.1.1", resolverUDP, []string{"1.1.1.1:53"}, "", false},
+		{"UDP://1.1.1.1:53", resolverUDP, []string{"1.1.1.1:53"}, "", false},
+		{"udp://1.1.1.1:53/", resolverUDP, []string{"1.1.1.1:53"}, "", false},
+		{"1.1.1.1:53?x=1", resolverUDP, []string{"1.1.1.1:53"}, "", false},
+		{"[::1]:53", resolverUDP, []string{"[::1]:53"}, "", false},
+		{"1.1.1.1:53,8.8.8.8:53", resolverUDP, []string{"1.1.1.1:53", "8.8.8.8:53"}, "", false},
+		{"1.1.1.1,8.8.8.8", resolverUDP, []string{"1.1.1.1:53", "8.8.8.8:53"}, "", false},
+		{"1.1.1.1:53, 8.8.8.8:53", resolverUDP, []string{"1.1.1.1:53", "8.8.8.8:53"}, "", false},
+		{"udp://1.1.1.1:53,udp://8.8.8.8:53", resolverUDP, []string{"1.1.1.1:53", "8.8.8.8:53"}, "", false},
+		{"https://1.1.1.1/dns-query", resolverDoH, nil, "https://1.1.1.1/dns-query", false},
+		{"https://dns.google/dns-query", resolverDoH, nil, "https://dns.google/dns-query", false},
+		{"HTTPS://dns.google/dns-query", resolverDoH, nil, "HTTPS://dns.google/dns-query", false},
+		{"tls://1.1.1.1", resolverDoT, []string{"1.1.1.1:853"}, "", false},
+		{"tls://1.1.1.1:853", resolverDoT, []string{"1.1.1.1:853"}, "", false},
+		{"dot://8.8.8.8:853", resolverDoT, []string{"8.8.8.8:853"}, "", false},
+		{"TLS://dns.google:853", resolverDoT, []string{"dns.google:853"}, "", false},
+		{"tcp://1.1.1.1:53", resolverUDP, nil, "", true},
+		{"https://1.1.1.1", resolverDoH, nil, "", true},
+		{"https:///dns-query", resolverDoH, nil, "", true},
+		{"tls://", resolverDoT, nil, "", true},
+		{"garbage:notaport", resolverUDP, nil, "", true},
+		{"1.1.1.1:0", resolverUDP, nil, "", true},
+		{"1.1.1.1:99999", resolverUDP, nil, "", true},
+		{"1.1.1.1:53,", resolverUDP, nil, "", true},
+		{",1.1.1.1:53", resolverUDP, nil, "", true},
+		{"1.1.1.1:53,https://dns.google/dns-query", resolverUDP, nil, "", true},
+		{"://", resolverUDP, nil, "", true},
+		{":53", resolverUDP, nil, "", true},
 	}
 	for _, c := range cases {
-		host, port, err := parseResolver(c.in)
+		spec, err := parseResolverSpec(c.in)
 		if c.wantErr {
 			if err == nil {
-				t.Errorf("parseResolver(%q): expected error, got host=%q port=%q", c.in, host, port)
+				t.Errorf("parseResolverSpec(%q): expected error, got %+v", c.in, spec)
 			}
 			continue
 		}
 		if err != nil {
-			t.Errorf("parseResolver(%q): unexpected error %v", c.in, err)
+			t.Errorf("parseResolverSpec(%q): unexpected error %v", c.in, err)
 			continue
 		}
-		if host != c.host || port != c.port {
-			t.Errorf("parseResolver(%q): got host=%q port=%q, want host=%q port=%q", c.in, host, port, c.host, c.port)
+		if spec.kind != c.kind {
+			t.Errorf("parseResolverSpec(%q): got kind %v, want %v", c.in, spec.kind, c.kind)
+		}
+		if spec.url != c.url {
+			t.Errorf("parseResolverSpec(%q): got url %q, want %q", c.in, spec.url, c.url)
+		}
+		if len(spec.addrs) != len(c.addrs) {
+			t.Errorf("parseResolverSpec(%q): got addrs %v, want %v", c.in, spec.addrs, c.addrs)
+			continue
+		}
+		for i := range spec.addrs {
+			if spec.addrs[i] != c.addrs[i] {
+				t.Errorf("parseResolverSpec(%q): got addrs %v, want %v", c.in, spec.addrs, c.addrs)
+				break
+			}
 		}
 	}
 }

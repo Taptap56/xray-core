@@ -18,8 +18,11 @@ package dnstt
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"net"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,6 +49,13 @@ type Dialer struct {
 	sess   *Session
 	pc     net.PacketConn
 	closed bool
+	// lastAutoType/lastAutoAt remember the last record type that
+	// established a session for AUTO probing (1FTunnel remembers
+	// the working type per config for 10 minutes; one Dialer
+	// serves one config, so the key is the Dialer itself).
+	// Guarded by mu.
+	lastAutoType string
+	lastAutoAt   time.Time
 	// estab is non-nil while a session establishment is in flight.
 	// Establishment runs WITHOUT holding mu (NewSession blocks for
 	// the Noise handshake), so Close never blocks on it; concurrent
@@ -246,82 +256,357 @@ func (d *Dialer) getSession() (*Session, error) {
 	return e.sess, e.err
 }
 
-// parseResolver normalises a user-typed resolver into host and port.
-// Accepts a bare host (default port 53), host:port, and the udp://
-// form standard SlowDNS editors (e.g. HTTP Custom) advertise. The
-// tunnel itself is always plain UDP, so DoH (https://) and DoT
-// (tls://, dot://) URLs are NOT accepted: silently treating one as a
-// plain UDP resolver would mislead the user, so they fail here with
-// a clear error instead. Returns a clear error for genuinely
-// unusable input.
-func parseResolver(resolver string) (host, port string, err error) {
+// resolverKind is the transport a parsed DNSTT resolver value
+// selects: plain UDP (one or several resolvers), DNS over HTTPS,
+// or DNS over TLS.
+type resolverKind int
+
+const (
+	resolverUDP resolverKind = iota
+	resolverDoH
+	resolverDoT
+)
+
+// resolverSpec is one parsed DNSTT resolver value. UDP carries one
+// or more "host:port" addresses (several comma-separated, like
+// 1FTunnel "auto" passing every device DNS at once); DoH carries
+// the full https:// URL; DoT carries exactly one "host:port".
+type resolverSpec struct {
+	kind  resolverKind
+	addrs []string
+	url   string
+}
+
+// parseResolverSpec normalises a user-typed resolver into a
+// resolverSpec. Accepted forms (mirroring 1FTunnel's resolver()
+// parsing, p3/w.java R()):
+//   - "" -> UDP 1.1.1.1:53 (the built-in default)
+//   - bare host, host:port, udp://host[:port] -> UDP
+//   - "a:53,b:53" (comma-separated) -> UDP, every entry
+//   - https://host/path -> DoH (a path is required, as in 1FTunnel)
+//   - tls://host[:port], dot://host[:port] -> DoT (default port 853)
+//
+// tcp:// is rejected: the fork has no TCP DNS transport. Returns a
+// clear error for genuinely unusable input.
+func parseResolverSpec(resolver string) (resolverSpec, error) {
 	s := strings.TrimSpace(resolver)
 	if s == "" {
-		return "1.1.1.1", "53", nil
+		return resolverSpec{kind: resolverUDP, addrs: []string{"1.1.1.1:53"}}, nil
 	}
-	// A leading scheme is only accepted for plain UDP DNS: "udp://"
-	// must not reach SplitHostPort, which chokes on the "://" (too
-	// many colons) and leaves the whole string as the host, so the
-	// resolver can never be resolved and the session never starts.
-	// Any other scheme (https://, tls://, dot://, tcp://, ...) is a
-	// transport this UDP-only dialer does not speak: fail loudly.
 	if i := strings.Index(s, "://"); i >= 0 {
 		scheme := strings.ToLower(s[:i])
-		if scheme != "udp" {
-			return "", "", errors.New("dnstt: unsupported resolver scheme " + strconv.Quote(scheme) + " (only plain host, host:port or udp:// are supported)")
+		switch scheme {
+		case "udp":
+			return parseUDPResolverList(s[i+3:], resolver)
+		case "https":
+			u, err := url.Parse(s)
+			if err != nil || u.Host == "" || u.Path == "" {
+				return resolverSpec{}, errors.New("dnstt: invalid DoH resolver " + strconv.Quote(resolver))
+			}
+			return resolverSpec{kind: resolverDoH, url: s}, nil
+		case "tls", "dot":
+			addr, err := normaliseHostPort(s[i+3:], "853", resolver)
+			if err != nil {
+				return resolverSpec{}, err
+			}
+			return resolverSpec{kind: resolverDoT, addrs: []string{addr}}, nil
+		default:
+			return resolverSpec{}, errors.New("dnstt: unsupported resolver scheme " + strconv.Quote(scheme) + " (only plain host, host:port, udp://, https://, tls:// or dot:// are supported)")
 		}
-		s = s[i+3:]
 	}
-	// Strip a trailing path, query or fragment ("udp://1.1.1.1:53/").
-	if i := strings.IndexAny(s, "/?#"); i >= 0 {
-		s = s[:i]
+	return parseUDPResolverList(s, resolver)
+}
+
+// parseUDPResolverList parses one or more comma-separated UDP
+// resolvers ("host", "host:port", each optionally prefixed with
+// udp:// and trailed by a path/query/fragment, which are stripped).
+func parseUDPResolverList(s, original string) (resolverSpec, error) {
+	parts := strings.Split(s, ",")
+	addrs := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return resolverSpec{}, errors.New("dnstt: invalid resolver " + strconv.Quote(original))
+		}
+		// A leading scheme is only accepted for plain UDP DNS:
+		// "udp://" must not reach SplitHostPort, which chokes on
+		// the "://" (too many colons). Any other scheme here is a
+		// transport this UDP list does not speak: fail loudly.
+		if i := strings.Index(p, "://"); i >= 0 {
+			if strings.ToLower(p[:i]) != "udp" {
+				return resolverSpec{}, errors.New("dnstt: unsupported resolver scheme " + strconv.Quote(strings.ToLower(p[:i])) + " in resolver list " + strconv.Quote(original))
+			}
+			p = p[i+3:]
+		}
+		// Strip a trailing path, query or fragment ("udp://1.1.1.1:53/").
+		if i := strings.IndexAny(p, "/?#"); i >= 0 {
+			p = p[:i]
+		}
+		addr, err := normaliseHostPort(p, "53", original)
+		if err != nil {
+			return resolverSpec{}, err
+		}
+		addrs = append(addrs, addr)
 	}
+	return resolverSpec{kind: resolverUDP, addrs: addrs}, nil
+}
+
+// normaliseHostPort turns a bare host or a host:port into a
+// "host:port" string, applying defaultPort when no port is given.
+// Bracketed IPv6 ("[::1]:53") passes through SplitHostPort
+// unchanged. Returns a clear error for an empty host or an
+// out-of-range port.
+func normaliseHostPort(s, defaultPort, original string) (string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return "", "", errors.New("dnstt: invalid resolver " + resolver)
+		return "", errors.New("dnstt: invalid resolver " + strconv.Quote(original))
 	}
-	host, port, err = net.SplitHostPort(s)
+	host, port, err := net.SplitHostPort(s)
 	if err != nil {
-		host, port = s, "53"
+		host, port = s, defaultPort
 	}
 	if host == "" {
-		return "", "", errors.New("dnstt: invalid resolver " + resolver)
+		return "", errors.New("dnstt: invalid resolver " + strconv.Quote(original))
 	}
 	if p, err := strconv.Atoi(port); err != nil || p <= 0 || p > 65535 {
-		return "", "", errors.New("dnstt: invalid resolver " + resolver)
+		return "", errors.New("dnstt: invalid resolver " + strconv.Quote(original))
 	}
-	return host, port, nil
+	return net.JoinHostPort(host, port), nil
+}
+
+// isAutoRecordType reports whether the configured record type means
+// "probe the types in order" (1FTunnel AUTO). Empty keeps the legacy
+// TXT default; only the explicit "otomatis"/"auto" values probe.
+func isAutoRecordType(recordType string) bool {
+	switch strings.ToLower(strings.TrimSpace(recordType)) {
+	case "otomatis", "auto":
+		return true
+	}
+	return false
+}
+
+// autoMemoryTTL is how long an AUTO probe remembers the last working
+// record type (1FTunnel: 10 minutes).
+const autoMemoryTTL = 10 * time.Minute
+
+// autoProbeTimeout bounds one AUTO candidate attempt (1FTunnel waits
+// at most ~8 s per type). It is also the -reply-timeout value for
+// explicit AAAA/SVCB/HTTPS over UDP (see handshakeReplyTimeout).
+const autoProbeTimeout = 8 * time.Second
+
+// legacyHandshakeTimeout is the Noise-handshake deadline when no
+// reply timeout applies (the pre-fix12 behaviour).
+const legacyHandshakeTimeout = 60 * time.Second
+
+// handshakeReplyTimeout returns the Noise-handshake deadline for one
+// session attempt. 1FTunnel passes -reply-timeout 8s only for UDP
+// transport with record type AAAA/SVCB/HTTPS, and waits at most ~8 s
+// per type while AUTO-probing; every other case keeps the legacy
+// 60 s. The flag itself is absent from stock dnstt (both the 2022
+// mirror and current v1.20260501.0), so the exact engine semantics
+// are unverified — the observable equivalent in this architecture
+// is bounding the handshake wait, which is the only place a reply
+// wait is bounded (KCP retransmits below it at RTO granularity).
+func handshakeReplyTimeout(spec resolverSpec, recordType string, probing bool) time.Duration {
+	if probing {
+		return autoProbeTimeout
+	}
+	if spec.kind != resolverUDP {
+		return legacyHandshakeTimeout
+	}
+	code, err := recordTypeCode(recordType)
+	// 1FTunnel's set is {AAAA, SVCB, HTTPS}; AAAA is unreachable
+	// here because the fork rejects it as a carrier (see
+	// recordTypeCode), so the effective set is {SVCB, HTTPS}.
+	if err == nil && (code == RRTypeSVCB || code == RRTypeHTTPS) {
+		return autoProbeTimeout
+	}
+	return legacyHandshakeTimeout
+}
+
+// autoCandidateOrder returns the record types an AUTO probe tries,
+// in order. It mirrors 1FTunnel's two ladders (w3/m.java),
+// restricted to the carriers this fork can send and decode
+// (TXT/NULL/SVCB/HTTPS): the typed-resolver ladder f6271d is
+// NULL, TXT, SVCB, AAAA, NS, CNAME, MX, SRV, A, HTTPS; the
+// auto-resolver ladder f6272e is SVCB, AAAA, HTTPS, A, NULL, TXT,
+// NS, CNAME, MX, SRV. NS/CNAME/MX/SRV/A/AAAA are not probed: the
+// fork has no downstream decoder for those carriers (stock dnstt
+// answers TXT only; the AutoSC server's RDATA encoding for them is
+// unverified). Which ladder applies is read off the resolver
+// string: a comma-separated list is only produced by operator
+// discovery (the app's "auto"), a typed resolver is a single
+// value. The remembered working type (fresh within autoMemoryTTL)
+// goes first; a stale one goes second, after the ladder's first
+// type — the same rule 1FTunnel applies.
+func (d *Dialer) autoCandidateOrder() []string {
+	var base []string
+	if strings.Contains(d.resolver, ",") {
+		base = []string{"svcb", "https", "null", "txt"}
+	} else {
+		base = []string{"null", "txt", "svcb", "https"}
+	}
+	d.mu.Lock()
+	last, at := d.lastAutoType, d.lastAutoAt
+	d.mu.Unlock()
+	if last == "" || !containsString(base, last) {
+		return base
+	}
+	if time.Since(at) < autoMemoryTTL {
+		order := []string{last}
+		for _, rt := range base {
+			if rt != last {
+				order = append(order, rt)
+			}
+		}
+		return order
+	}
+	order := []string{base[0]}
+	if base[0] != last {
+		order = append(order, last)
+	}
+	for _, rt := range base {
+		if rt != base[0] && rt != last {
+			order = append(order, rt)
+		}
+	}
+	return order
+}
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// rememberAutoType records a record type that established a session,
+// for the next AUTO probe within autoMemoryTTL. Caller must not
+// hold d.mu (establish() runs without it).
+func (d *Dialer) rememberAutoType(recordType string) {
+	d.mu.Lock()
+	d.lastAutoType, d.lastAutoAt = recordType, time.Now()
+	d.mu.Unlock()
 }
 
 // establish dials a fresh DNSTT session. It must NOT be called with
 // d.mu held: NewSession blocks for the Noise handshake.
 func (d *Dialer) establish() (*Session, net.PacketConn, error) {
-	host, portStr, err := parseResolver(d.resolver)
+	if isAutoRecordType(d.recordType) {
+		return d.establishAuto()
+	}
+	return d.establishOne(d.recordType, false)
+}
+
+// establishOne dials one session for a single record type, opening a
+// fresh transport for the attempt. probing marks an AUTO-probe
+// attempt, which bounds the handshake wait to 8 s (see
+// handshakeReplyTimeout). The caller owns the returned PacketConn
+// and closes it when the session ends or the attempt fails.
+func (d *Dialer) establishOne(recordType string, probing bool) (*Session, net.PacketConn, error) {
+	spec, err := parseResolverSpec(d.resolver)
 	if err != nil {
 		return nil, nil, err
 	}
-	udpAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, portStr))
-	if err != nil {
-		return nil, nil, errors.New("dnstt: resolve resolver ", d.resolver).Base(err)
-	}
-	pc, err := net.ListenPacket("udp", ":0")
-	if err != nil {
-		return nil, nil, errors.New("dnstt: listen udp").Base(err)
-	}
 	pubkey, err := hex.DecodeString(d.pubkeyHex)
 	if err != nil || len(pubkey) != KeyLen {
-		_ = pc.Close()
 		return nil, nil, errors.New("dnstt: public key must be 64 hex chars (32 bytes)")
 	}
-	sess, err := NewSession(pc, udpAddr, SessionConfig{
-		Domain:     d.ns,
-		Pubkey:     pubkey,
-		KCPWindow:  d.kcpWindow,
-		RecordType: d.recordType,
+	pc, remote, err := d.openTransport(spec)
+	if err != nil {
+		return nil, nil, err
+	}
+	sess, err := NewSession(pc, remote, SessionConfig{
+		Domain:       d.ns,
+		Pubkey:       pubkey,
+		KCPWindow:    d.kcpWindow,
+		RecordType:   recordType,
+		ReplyTimeout: handshakeReplyTimeout(spec, recordType, probing),
 	})
 	if err != nil {
 		_ = pc.Close()
 		return nil, nil, err
 	}
 	return sess, pc, nil
+}
+
+// establishAuto probes the AUTO candidate record types in order
+// (1FTunnel AUTO: try each type with a bounded wait, remember the
+// one that connects), returning the first session that handshakes.
+// A failed attempt costs at most 8 s (its handshake deadline), so
+// a full sweep of the four supported carriers costs at most ~32 s;
+// the remembered type makes the next probe start with the winner.
+func (d *Dialer) establishAuto() (*Session, net.PacketConn, error) {
+	var lastErr error
+	for _, recordType := range d.autoCandidateOrder() {
+		sess, pc, err := d.establishOne(recordType, true)
+		if err == nil {
+			d.rememberAutoType(recordType)
+			return sess, pc, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("dnstt: AUTO: no record type established a session")
+	}
+	return nil, nil, lastErr
+}
+
+// openTransport builds the DNS transport for one session attempt: a
+// UDP socket (fanning out to every resolver when several are
+// configured), a DoH packet conn, or a DoT packet conn. The caller
+// owns the returned conn and closes it when the session ends or the
+// attempt fails.
+func (d *Dialer) openTransport(spec resolverSpec) (net.PacketConn, net.Addr, error) {
+	switch spec.kind {
+	case resolverDoH:
+		pconn, err := newDoHTransport(spec.url)
+		if err != nil {
+			return nil, nil, err
+		}
+		return pconn, DummyAddr{}, nil
+	case resolverDoT:
+		pconn, err := newDoTTransport(spec.addrs[0])
+		if err != nil {
+			return nil, nil, err
+		}
+		return pconn, DummyAddr{}, nil
+	default:
+		addrs := make([]net.Addr, 0, len(spec.addrs))
+		for _, a := range spec.addrs {
+			udpAddr, err := net.ResolveUDPAddr("udp", a)
+			if err != nil {
+				return nil, nil, errors.New("dnstt: resolve resolver " + a).Base(err)
+			}
+			addrs = append(addrs, udpAddr)
+		}
+		pc, err := net.ListenPacket("udp", ":0")
+		if err != nil {
+			return nil, nil, errors.New("dnstt: listen udp").Base(err)
+		}
+		if len(addrs) > 1 {
+			return &multiResolverConn{conn: pc, addrs: addrs}, addrs[0], nil
+		}
+		return pc, addrs[0], nil
+	}
+}
+
+// newDoHTransport builds a DNS-over-HTTPS transport for urlString.
+// Standard TLS (1FTunnel passes -utls none) and no proxy from the
+// environment (upstream disables ProxyFromEnvironment the same way —
+// the tunnel's own DNS must not loop through a proxy).
+func newDoHTransport(urlString string) (net.PacketConn, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	return NewHTTPPacketConn(transport, urlString, 32)
+}
+
+// newDoTTransport builds a DNS-over-TLS transport for addr
+// ("host:port"). The TLS dialer verifies the server certificate
+// (ServerName derived from the address, as in upstream); no uTLS
+// fingerprint (1FTunnel passes -utls none).
+func newDoTTransport(addr string) (net.PacketConn, error) {
+	return NewTLSPacketConn(addr, (&tls.Dialer{}).DialContext)
 }
