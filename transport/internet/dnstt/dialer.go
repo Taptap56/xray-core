@@ -34,8 +34,8 @@ import (
 // DefaultResolver is used when no resolver is configured.
 const DefaultResolver = "1.1.1.1:53"
 
-// DefaultKCPWindow mirrors the dnstt-client default.
-const DefaultKCPWindow = 512
+// DefaultKCPWindow mirrors 1FTunnel libdnstt (4096; v7-fix13).
+const DefaultKCPWindow = 4096
 
 // Dialer dials net.Conns over a shared DNSTT session.
 type Dialer struct {

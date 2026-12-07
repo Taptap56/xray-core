@@ -7,8 +7,11 @@ package dnstt
 import "errors"
 
 // QueueSize is the size of send and receive queues in QueuePacketConn and
-// RemoteMap.
-const QueueSize = 128
+// RemoteMap. v7-fix13: raised from 128 to 8192 (1FTunnel's libdnstt
+// uses 8192 for both queues). The queues silently DROP when full, so
+// they must stay well above the KCP window (default 4096), otherwise
+// KCP bursts are cut and recover only through RTO.
+const QueueSize = 8192
 
 var errClosedPacketConn = errors.New("operation on closed connection")
 var errNotImplemented = errors.New("not implemented")

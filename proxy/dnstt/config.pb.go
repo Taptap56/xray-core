@@ -41,7 +41,7 @@ type Config struct {
 	// DNS resolver for the DNSTT session, "host:port".
 	// Empty means "1.1.1.1:53".
 	Resolver string `protobuf:"bytes,3,opt,name=resolver,proto3" json:"resolver,omitempty"`
-	// DNSTT KCP window. 0 means 512.
+	// DNSTT KCP window. 0 means 4096.
 	KcpWindow uint32 `protobuf:"varint,4,opt,name=kcp_window,json=kcpWindow,proto3" json:"kcp_window,omitempty"`
 	// DNSTT DNS record type: "txt" (default) or "null". Some servers
 	// only answer NULL queries (proven by HTTP Custom for one account),

@@ -28,7 +28,7 @@ message Config {
   // DNS resolver for the DNSTT session, "host:port".
   // Empty means "1.1.1.1:53".
   string resolver = 3;
-  // DNSTT KCP window. 0 means 512.
+  // DNSTT KCP window. 0 means 4096.
   uint32 kcp_window = 4;
   // DNSTT DNS record type: "txt" (default) or "null". Some servers
   // only answer NULL queries (proven by HTTP Custom for one account),

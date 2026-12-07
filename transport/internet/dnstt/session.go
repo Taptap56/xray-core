@@ -36,7 +36,7 @@ import (
 type SessionConfig struct {
 	Domain    string // tunnel domain, e.g. t.example.com
 	Pubkey    []byte // 32-byte Noise server public key (from 64 hex chars)
-	KCPWindow int    // 0 = 64 (DNSTT client default: QueueSize/2)
+	KCPWindow int    // 0 = DefaultKCPWindow (4096, as 1FTunnel)
 	MTU       int    // 0 = computed from the domain (DNSTT client formula)
 	// RecordType: "", "otomatis", "txt" = TXT; "null" = NULL;
 	// "1f"/"svcb" = SVCB (TYPE 64); "https"/"1ft2" = HTTPS
@@ -119,7 +119,7 @@ func NewSession(transport net.PacketConn, remote net.Addr, cfg SessionConfig) (*
 	}
 	window := cfg.KCPWindow
 	if window <= 0 {
-		window = QueueSize / 2
+		window = DefaultKCPWindow
 	}
 
 	// Record type — TXT default, NULL untuk server yang hanya
@@ -144,7 +144,10 @@ func NewSession(transport net.PacketConn, remote net.Addr, cfg SessionConfig) (*
 		_ = pconn.Close()
 	}
 	kcpConn.SetStreamMode(true)
-	kcpConn.SetNoDelay(0, 0, 0, 1)
+	// v7-fix13: turbo mode like 1FTunnel's libdnstt, SetNoDelay(1,10,2,1):
+	// min RTO 30 ms, gentler RTO backoff, fast retransmit after 2
+	// duplicate ACKs. Stock dnstt uses (0,0,0,1).
+	kcpConn.SetNoDelay(1, 10, 2, 1)
 	kcpConn.SetWindowSize(window, window)
 	if !kcpConn.SetMtu(mtu) {
 		cleanup()

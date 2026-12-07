@@ -33,7 +33,11 @@ const (
 
 	// A limit on the number of empty poll requests we may send in a burst
 	// as a result of receiving data.
-	pollLimit = 16
+	pollLimit = 256
+
+	// A response whose payload is at least this many bytes is
+	// considered full and earns two polls instead of one.
+	fullResponseThreshold = 256
 )
 
 // base32Encoding is a base32 encoding without padding.
@@ -272,9 +276,19 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		// serve as another stream of polls whose rate is proportional
 		// to the rate of incoming packets.
 		if any {
-			select {
-			case c.pollChan <- struct{}{}:
-			default:
+			// v7-fix13: 1FTunnel's engine sends 1 or 2 polls per
+			// response (inlined pollsAfterResponse): 2 when the
+			// response is "full". Threshold 256 bytes is read from
+			// the binary and approximate.
+			polls := 1
+			if len(payload) >= fullResponseThreshold {
+				polls = 2
+			}
+			for i := 0; i < polls; i++ {
+				select {
+				case c.pollChan <- struct{}{}:
+				default:
+				}
 			}
 		}
 	}
