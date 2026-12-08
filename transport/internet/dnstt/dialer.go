@@ -62,6 +62,21 @@ type Dialer struct {
 	// getSession callers wait on estab.done instead of starting a
 	// second establishment.
 	estab *estabState
+
+	// v7-fix14: parallel sessions like SuryaTunnel's XRAY mode
+	// ("sessions": 4). sess/pc/estab above are session #0; extras
+	// hold sessions #1.. which are established in the background
+	// after #0 is up, and every new stream goes to the next live
+	// session in round-robin order. nil/empty = single session.
+	extras []*extraSlot
+	rr     uint32
+}
+
+// extraSlot is one additional parallel session. Guarded by Dialer.mu.
+type extraSlot struct {
+	sess         *Session
+	pc           net.PacketConn
+	establishing bool
 }
 
 type estabState struct {
@@ -108,12 +123,131 @@ func NewDialerWithRecordType(ns, pubkeyHex, resolver string, kcpWindow int, reco
 	}, nil
 }
 
+// MaxSessions bounds the number of parallel DNSTT sessions.
+const MaxSessions = 8
+
+// NewDialerWithSessions is NewDialerWithRecordType with `sessions`
+// parallel DNSTT sessions (1 = a single shared session). kcpWindow is
+// the TOTAL in-flight budget: each session gets kcpWindow/sessions
+// (at least 256), so more sessions do not multiply the load on the
+// resolver.
+func NewDialerWithSessions(ns, pubkeyHex, resolver string, kcpWindow int, recordType string, sessions int) (*Dialer, error) {
+	if sessions < 1 {
+		sessions = 1
+	}
+	if sessions > MaxSessions {
+		sessions = MaxSessions
+	}
+	if kcpWindow <= 0 {
+		kcpWindow = DefaultKCPWindow
+	}
+	if sessions > 1 {
+		kcpWindow /= sessions
+		if kcpWindow < 256 {
+			kcpWindow = 256
+		}
+	}
+	d, err := NewDialerWithRecordType(ns, pubkeyHex, resolver, kcpWindow, recordType)
+	if err != nil {
+		return nil, err
+	}
+	if sessions > 1 {
+		d.extras = make([]*extraSlot, sessions-1)
+		for i := range d.extras {
+			d.extras[i] = &extraSlot{}
+		}
+	}
+	return d, nil
+}
+
+// pickSession returns the session the next stream should use. It
+// always returns session #0 (establishing it if needed); with extras
+// configured it also starts establishing any missing extra session in
+// the background and round-robins over the live ones, so the first
+// stream never waits for the extra handshakes.
+func (d *Dialer) pickSession() (*Session, error) {
+	first, err := d.getSession()
+	if err != nil {
+		return nil, err
+	}
+	if len(d.extras) == 0 {
+		return first, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return first, nil
+	}
+	live := make([]*Session, 0, len(d.extras)+1)
+	live = append(live, first)
+	for _, ex := range d.extras {
+		if ex.sess != nil && !ex.sess.IsDead() {
+			live = append(live, ex.sess)
+			continue
+		}
+		if ex.establishing {
+			continue
+		}
+		if ex.sess != nil {
+			_ = ex.sess.Close()
+			ex.sess = nil
+		}
+		if ex.pc != nil {
+			_ = ex.pc.Close()
+			ex.pc = nil
+		}
+		ex.establishing = true
+		go d.establishExtra(ex)
+	}
+	d.rr++
+	return live[int(d.rr%uint32(len(live)))], nil
+}
+
+// establishExtra dials one additional session in the background.
+func (d *Dialer) establishExtra(ex *extraSlot) {
+	sess, pc, err := d.establish()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ex.establishing = false
+	if err != nil {
+		return
+	}
+	if d.closed {
+		_ = sess.Close()
+		_ = pc.Close()
+		return
+	}
+	ex.sess, ex.pc = sess, pc
+}
+
+// dropSession closes the given (probably dead) session, whether it is
+// session #0 or an extra, so the next pick replaces it.
+func (d *Dialer) dropSession(sess *Session) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.sess == sess {
+		_ = d.closeMainLocked()
+		return
+	}
+	for _, ex := range d.extras {
+		if ex.sess == sess {
+			_ = ex.sess.Close()
+			ex.sess = nil
+			if ex.pc != nil {
+				_ = ex.pc.Close()
+				ex.pc = nil
+			}
+			return
+		}
+	}
+}
+
 // EnsureSession establishes the shared session if it is not already
 // up, in the background-keeper style of dnstt-client: it retries until
 // the session is established or ctx is done.
 func (d *Dialer) EnsureSession(ctx context.Context) error {
 	for {
-		if _, err := d.getSession(); err == nil {
+		if _, err := d.pickSession(); err == nil {
 			return nil
 		} else if ctx.Err() != nil {
 			return err
@@ -145,7 +279,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 	}
 	sessCh := make(chan sessResult, 1)
 	go func() {
-		sess, err := d.getSession()
+		sess, err := d.pickSession()
 		sessCh <- sessResult{sess, err}
 	}()
 	var sess *Session
@@ -174,7 +308,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 		return nil, ctx.Err()
 	case r := <-ch:
 		if r.err != nil {
-			d.resetSession()
+			d.dropSession(sess)
 			return nil, errors.New("dnstt: open stream").Base(r.err)
 		}
 		return r.conn, nil
@@ -192,6 +326,22 @@ func (d *Dialer) Close() error {
 }
 
 func (d *Dialer) closeLocked() error {
+	err := d.closeMainLocked()
+	for _, ex := range d.extras {
+		if ex.sess != nil {
+			_ = ex.sess.Close()
+			ex.sess = nil
+		}
+		if ex.pc != nil {
+			_ = ex.pc.Close()
+			ex.pc = nil
+		}
+	}
+	return err
+}
+
+// closeMainLocked closes session #0 only. Caller holds d.mu.
+func (d *Dialer) closeMainLocked() error {
 	var err error
 	if d.sess != nil {
 		err = d.sess.Close()
@@ -209,7 +359,7 @@ func (d *Dialer) closeLocked() error {
 func (d *Dialer) resetSession() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_ = d.closeLocked()
+	_ = d.closeMainLocked()
 }
 
 // getSession returns the live shared session, establishing it first
@@ -226,7 +376,7 @@ func (d *Dialer) getSession() (*Session, error) {
 		d.mu.Unlock()
 		return sess, nil
 	}
-	_ = d.closeLocked()
+	_ = d.closeMainLocked()
 	if d.estab != nil {
 		e := d.estab
 		d.mu.Unlock()

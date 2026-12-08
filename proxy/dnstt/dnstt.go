@@ -55,6 +55,11 @@ type Client struct {
 	dnsttDial *dnstt.Dialer
 }
 
+// dnsttOutboundSessions is the number of parallel DNSTT sessions the
+// outbound (VMess/VLESS/... over SlowDNS) uses, like SuryaTunnel's
+// XRAY mode ("sessions": 4). The SSH path keeps a single session.
+const dnsttOutboundSessions = 4
+
 // NewClient creates a DNSTT outbound handler from its config. It
 // validates the settings but does not dial anything yet: the DNSTT
 // session is established lazily on the first Process call.
@@ -62,7 +67,7 @@ func NewClient(ctx context.Context, config *Config) (*Client, error) {
 	if config == nil {
 		return nil, errors.New("dnstt: nil config")
 	}
-	dialer, err := dnstt.NewDialerWithRecordType(config.Ns, config.Pubkey, config.Resolver, int(config.KcpWindow), config.RecordType)
+	dialer, err := dnstt.NewDialerWithSessions(config.Ns, config.Pubkey, config.Resolver, int(config.KcpWindow), config.RecordType, dnsttOutboundSessions)
 	if err != nil {
 		return nil, errors.New("dnstt: invalid settings").Base(err)
 	}

@@ -35,9 +35,13 @@ const (
 	// as a result of receiving data.
 	pollLimit = 256
 
-	// A response whose payload is at least this many bytes is
-	// considered full and earns two polls instead of one.
-	fullResponseThreshold = 256
+	// v7-fix14: after a response, SuryaTunnel's engine sends as many
+	// polls as the response carried packets, clamped to 1..4
+	// (recvLoop). With several resolvers fanned out (multiResolverConn)
+	// every query already gets N responses, so the cap drops to 2 to
+	// avoid an N-fold query storm.
+	maxPollsSingle = 4
+	maxPollsMulti  = 2
 )
 
 // base32Encoding is a base32 encoding without padding.
@@ -241,6 +245,10 @@ func nextPacket(r *bytes.Reader) ([]byte, error) {
 // network, then we don't poll again, which decreases the effective in-flight
 // window.
 func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
+	maxPolls := maxPollsSingle
+	if m, ok := transport.(*multiResolverConn); ok && len(m.addrs) > 1 {
+		maxPolls = maxPollsMulti
+	}
 	for {
 		var buf [4096]byte
 		n, addr, err := transport.ReadFrom(buf[:])
@@ -262,12 +270,14 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		// Pull out the packets contained in the payload.
 		r := bytes.NewReader(payload)
 		any := false
+		npkt := 0
 		for {
 			p, err := nextPacket(r)
 			if err != nil {
 				break
 			}
 			any = true
+			npkt++
 			c.QueuePacketConn.QueueIncoming(p, addr)
 		}
 
@@ -276,13 +286,14 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		// serve as another stream of polls whose rate is proportional
 		// to the rate of incoming packets.
 		if any {
-			// v7-fix13: 1FTunnel's engine sends 1 or 2 polls per
-			// response (inlined pollsAfterResponse): 2 when the
-			// response is "full". Threshold 256 bytes is read from
-			// the binary and approximate.
-			polls := 1
-			if len(payload) >= fullResponseThreshold {
-				polls = 2
+			// v7-fix14: polls = packets in this response, 1..maxPolls
+			// (SuryaTunnel dtclDNSPacketConn.recvLoop: clamp(n,1,4)).
+			polls := npkt
+			if polls < 1 {
+				polls = 1
+			}
+			if polls > maxPolls {
+				polls = maxPolls
 			}
 			for i := 0; i < polls; i++ {
 				select {
