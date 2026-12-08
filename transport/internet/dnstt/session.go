@@ -24,8 +24,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/metacubex/kcp-go"
-	"github.com/metacubex/smux"
+	// v7-fix15: xtaci kcp-go/smux, the same libraries (and versions) as
+	// SuryaTunnel (v5.6.21 / v1.5.34) and 1FTunnel (v5.6.8 / v1.5.24),
+	// replacing the MetaCubeX forks used until fix14. API-compatible
+	// with stock dnstt (NewConn2, SetNoDelay, smux.Client, ...).
+	"github.com/xtaci/kcp-go/v5"
+	"github.com/xtaci/smux"
 )
 
 // SessionConfig configures one DNSTT session. Resolver is a UDP DNS
