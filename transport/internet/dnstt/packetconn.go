@@ -42,6 +42,15 @@ const (
 	// avoid an N-fold query storm.
 	maxPollsSingle = 4
 	maxPollsMulti  = 2
+
+	// ednsUDPPayloadSize is the UDP payload size advertised in the
+	// query's EDNS(0) OPT record. v7-fix18: 1232 as in 1FTunnel's
+	// libdnstt (v0.7.23 and v0.7.25 both build the OPT RR with
+	// Class=1232); stock dnstt advertises 4096. A server that sizes
+	// its answers by what the client advertises would otherwise send
+	// responses that fragment, and fragmented UDP is dropped on many
+	// mobile paths.
+	ednsUDPPayloadSize = 1232
 )
 
 // base32Encoding is a base32 encoding without padding.
@@ -407,7 +416,7 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 			{
 				Name:  Name{},
 				Type:  RRTypeOPT,
-				Class: 4096, // requester's UDP payload size
+				Class: ednsUDPPayloadSize, // requester's UDP payload size
 				TTL:   0,    // extended RCODE and flags
 				Data:  []byte{},
 			},
