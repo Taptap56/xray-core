@@ -262,10 +262,24 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		var buf [4096]byte
 		n, addr, err := transport.ReadFrom(buf[:])
 		if err != nil {
-			if err, ok := err.(net.Error); ok && err.Temporary() {
-				continue
+			// A deliberate Close (Session.Close closes both c and
+			// transport) is the only case where this loop should
+			// actually stop; check for it directly instead of
+			// trusting net.Error.Temporary(), which no longer
+			// reliably flags common transient conditions (e.g.
+			// ECONNREFUSED from an ICMP port-unreachable bounce) on
+			// modern Go. Misclassifying one of those as permanent
+			// silently killed this goroutine for the rest of the
+			// session's life — sendLoop keeps sending into the void
+			// and nothing is ever received again, until the idle
+			// timeout notices and the dialer builds a new session.
+			select {
+			case <-c.closed:
+				return err
+			default:
 			}
-			return err
+			time.Sleep(10 * time.Millisecond)
+			continue
 		}
 
 		// Got a response. Try to parse it as a DNS message.
