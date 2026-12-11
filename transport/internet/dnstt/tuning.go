@@ -25,25 +25,33 @@ import (
 //	          window is limited to half of it.
 //	sessions  parallel DNSTT sessions for non-SSH outbounds (1..8,
 //	          default 4).
+//	acknodelay
+//	          1 = ACK every incoming KCP packet immediately instead
+//	          of waiting for the next flush (default 1, v7-fix21);
+//	          0 = fix20 behaviour. ACKs compete with upload data
+//	          for query slots, so immediate ACKs clock the peer's
+//	          window sooner at the cost of more, smaller queries.
 type Tuning struct {
-	EDNS     int
-	NoDelay  int
-	Interval int
-	Resend   int
-	MaxPolls int
-	Queue    int
-	Sessions int // 0 = caller's default
+	EDNS       int
+	NoDelay    int
+	Interval   int
+	Resend     int
+	MaxPolls   int
+	Queue      int
+	Sessions   int // 0 = caller's default
+	ACKNoDelay int
 }
 
-// DefaultTuning is the fix18 behaviour.
+// DefaultTuning is the fix18 behaviour plus acknodelay=1 (fix21).
 func DefaultTuning() Tuning {
 	return Tuning{
-		EDNS:     ednsUDPPayloadSize,
-		NoDelay:  1,
-		Interval: 10,
-		Resend:   2,
-		MaxPolls: maxPollsSingle,
-		Queue:    QueueSize,
+		EDNS:       ednsUDPPayloadSize,
+		NoDelay:    1,
+		Interval:   10,
+		Resend:     2,
+		MaxPolls:   maxPollsSingle,
+		Queue:      QueueSize,
+		ACKNoDelay: 1,
 	}
 }
 
@@ -88,6 +96,10 @@ func SplitTuning(s string) (string, Tuning) {
 			t.Queue = clampInt(n, 1024, 65536)
 		case "sessions":
 			t.Sessions = clampInt(n, 1, MaxSessions)
+		case "acknodelay":
+			if n == 0 || n == 1 {
+				t.ACKNoDelay = n
+			}
 		}
 	}
 	return base, t

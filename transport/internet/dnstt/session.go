@@ -153,6 +153,10 @@ func NewSession(transport net.PacketConn, remote net.Addr, cfg SessionConfig) (*
 	// duplicate ACKs. Stock dnstt uses (0,0,0,1).
 	tu := currentTuning()
 	kcpConn.SetNoDelay(tu.NoDelay, tu.Interval, tu.Resend, 1)
+	// v7-fix21: ACK immediately on input instead of waiting for the
+	// next flush (kcp-go SetACKNoDelay). Default on; acknodelay=0 in
+	// the entry tuning restores the fix20 behaviour.
+	kcpConn.SetACKNoDelay(tu.ACKNoDelay == 1)
 	// The packet queues drop silently when full, so the window must
 	// stay well below them (v7-fix19: at most half the queue).
 	if limit := queueSize() / 2; window > limit {

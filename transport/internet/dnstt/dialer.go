@@ -636,13 +636,49 @@ func containsString(list []string, s string) bool {
 	return false
 }
 
+// autoCache remembers, for the life of the process, the record type
+// that won an AUTO race per tunnel domain + resolver (v7-fix21, like
+// SuryaTunnel's cached auto pick), so later connections — including
+// from a fresh Dialer for the same entry — skip probing entirely.
+// A cached type that stops working is evicted and the race reruns.
+var autoCache = struct {
+	sync.Mutex
+	m map[string]string
+}{m: make(map[string]string)}
+
+func (d *Dialer) autoCacheKey() string {
+	return strings.ToLower(strings.TrimSpace(d.ns)) + "|" + d.resolver
+}
+
+func autoCacheGet(key string) string {
+	autoCache.Lock()
+	defer autoCache.Unlock()
+	return autoCache.m[key]
+}
+
+func autoCachePut(key, recordType string) {
+	autoCache.Lock()
+	autoCache.m[key] = recordType
+	autoCache.Unlock()
+}
+
+func autoCacheEvict(key, recordType string) {
+	autoCache.Lock()
+	if autoCache.m[key] == recordType {
+		delete(autoCache.m, key)
+	}
+	autoCache.Unlock()
+}
+
 // rememberAutoType records a record type that established a session,
-// for the next AUTO probe within autoMemoryTTL. Caller must not
-// hold d.mu (establish() runs without it).
+// for the next AUTO probe within autoMemoryTTL and in the
+// process-wide autoCache. Caller must not hold d.mu (establish()
+// runs without it).
 func (d *Dialer) rememberAutoType(recordType string) {
 	d.mu.Lock()
 	d.lastAutoType, d.lastAutoAt = recordType, time.Now()
 	d.mu.Unlock()
+	autoCachePut(d.autoCacheKey(), recordType)
 }
 
 // establish dials a fresh DNSTT session. It must NOT be called with
@@ -686,26 +722,105 @@ func (d *Dialer) establishOne(recordType string, probing bool) (*Session, net.Pa
 	return sess, pc, nil
 }
 
-// establishAuto probes the AUTO candidate record types in order
-// (1FTunnel AUTO: try each type with a bounded wait, remember the
-// one that connects), returning the first session that handshakes.
-// A failed attempt costs at most 8 s (its handshake deadline), so
-// a full sweep of the four supported carriers costs at most ~32 s;
-// the remembered type makes the next probe start with the winner.
+// establishAuto races the AUTO candidate record types in parallel
+// (v7-fix21, like SuryaTunnel's raceRecordTypes) and returns the
+// first session that handshakes; the losers are closed as they
+// finish. A type cached from an earlier race for this domain +
+// resolver is tried alone first, so repeat connections do not
+// probe at all; if it fails, it is evicted and the full race
+// reruns without it. Every attempt keeps the 8 s probe bound, so
+// a full race costs at most ~8 s instead of the old sequential
+// sweep's ~32 s. Explicit record types never reach this path.
 func (d *Dialer) establishAuto() (*Session, net.PacketConn, error) {
-	var lastErr error
-	for _, recordType := range d.autoCandidateOrder() {
-		sess, pc, err := d.establishOne(recordType, true)
+	key := d.autoCacheKey()
+	candidates := d.autoCandidateOrder()
+	if cached := autoCacheGet(key); cached != "" && containsString(candidates, cached) {
+		sess, pc, err := d.establishOne(cached, true)
 		if err == nil {
-			d.rememberAutoType(recordType)
+			d.rememberAutoType(cached)
 			return sess, pc, nil
 		}
-		lastErr = err
+		autoCacheEvict(key, cached)
+		rest := candidates[:0:0]
+		for _, rt := range candidates {
+			if rt != cached {
+				rest = append(rest, rt)
+			}
+		}
+		candidates = rest
+	}
+	recordType, sess, pc, err := raceAutoCandidates(candidates,
+		func(rt string) (*Session, net.PacketConn, error) {
+			return d.establishOne(rt, true)
+		},
+		func(sess *Session, pc net.PacketConn) {
+			if sess != nil {
+				_ = sess.Close()
+			}
+			if pc != nil {
+				_ = pc.Close()
+			}
+		})
+	if err != nil {
+		return nil, nil, err
+	}
+	d.rememberAutoType(recordType)
+	return sess, pc, nil
+}
+
+type autoRaceResult struct {
+	recordType string
+	sess       *Session
+	pc         net.PacketConn
+	err        error
+}
+
+// raceAutoCandidates runs try for every candidate concurrently and
+// returns the first success. Sessions that succeed after the
+// winner are passed to closeLoser; if every candidate fails, the
+// last error is returned. Split out of establishAuto so the race
+// mechanics are unit-testable without a DNS server.
+func raceAutoCandidates(candidates []string,
+	try func(string) (*Session, net.PacketConn, error),
+	closeLoser func(*Session, net.PacketConn),
+) (string, *Session, net.PacketConn, error) {
+	if len(candidates) == 0 {
+		return "", nil, nil, errors.New("dnstt: AUTO: no record type established a session")
+	}
+	results := make(chan autoRaceResult, len(candidates))
+	for _, rt := range candidates {
+		go func(rt string) {
+			sess, pc, err := try(rt)
+			results <- autoRaceResult{recordType: rt, sess: sess, pc: pc, err: err}
+		}(rt)
+	}
+	var lastErr error
+	for i := range candidates {
+		r := <-results
+		if r.err != nil {
+			lastErr = r.err
+			continue
+		}
+		// Winner: return at once; drain and close the remaining
+		// attempts in the background (each is bounded by the 8 s
+		// probe timeout, and the results channel is buffered, so
+		// no goroutine blocks on send).
+		if remaining := len(candidates) - i - 1; remaining > 0 {
+			go func() {
+				for range remaining {
+					l := <-results
+					if l.err == nil {
+						closeLoser(l.sess, l.pc)
+					}
+				}
+			}()
+		}
+		return r.recordType, r.sess, r.pc, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("dnstt: AUTO: no record type established a session")
 	}
-	return nil, nil, lastErr
+	return "", nil, nil, lastErr
 }
 
 // openTransport builds the DNS transport for one session attempt: a

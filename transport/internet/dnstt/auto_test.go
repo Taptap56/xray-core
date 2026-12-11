@@ -1,7 +1,10 @@
 package dnstt
 
 import (
+	"errors"
+	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -122,4 +125,85 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// TestRaceAutoCandidates proves the AUTO race returns the first
+// candidate that succeeds (not the first in ladder order), closes
+// later successes, and reports an error when every candidate
+// fails.
+func TestRaceAutoCandidates(t *testing.T) {
+	var closed atomic.Int32
+	closeLoser := func(*Session, net.PacketConn) { closed.Add(1) }
+
+	// https answers first, txt also succeeds later (must be
+	// closed), null/https-fast fail.
+	try := func(rt string) (*Session, net.PacketConn, error) {
+		switch rt {
+		case "https":
+			return &Session{}, nil, nil
+		case "txt":
+			time.Sleep(50 * time.Millisecond)
+			return &Session{}, nil, nil
+		default:
+			return nil, nil, errors.New("nope " + rt)
+		}
+	}
+	rt, sess, _, err := raceAutoCandidates(
+		[]string{"null", "txt", "svcb", "https"}, try, closeLoser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rt != "https" || sess == nil {
+		t.Fatalf("winner: got %q sess=%v, want https", rt, sess)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for closed.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if closed.Load() != 1 {
+		t.Fatalf("losers closed: got %d, want 1", closed.Load())
+	}
+
+	// All fail: error, no winner.
+	rt, sess, _, err = raceAutoCandidates(
+		[]string{"null", "txt"},
+		func(string) (*Session, net.PacketConn, error) {
+			return nil, nil, errors.New("down")
+		}, closeLoser)
+	if err == nil || rt != "" || sess != nil {
+		t.Fatalf("all fail: got rt=%q sess=%v err=%v", rt, sess, err)
+	}
+
+	// No candidates: error.
+	if _, _, _, err = raceAutoCandidates(nil, try, closeLoser); err == nil {
+		t.Fatal("empty candidates must error")
+	}
+}
+
+// TestAutoCache proves the process-wide AUTO cache is keyed by
+// domain+resolver and eviction only removes the matching type.
+func TestAutoCache(t *testing.T) {
+	d := &Dialer{ns: "DNS.Example.ID", resolver: "1.1.1.1:53", recordType: "otomatis"}
+	key := d.autoCacheKey()
+	if key != "dns.example.id|1.1.1.1:53" {
+		t.Fatalf("cache key: got %q", key)
+	}
+	autoCacheEvict(key, "https")
+	if got := autoCacheGet(key); got != "" {
+		t.Fatalf("cache before put: got %q", got)
+	}
+	d.rememberAutoType("https")
+	if got := autoCacheGet(key); got != "https" {
+		t.Fatalf("cache after remember: got %q", got)
+	}
+	// Evicting a different type keeps the entry; evicting the
+	// stored type removes it.
+	autoCacheEvict(key, "txt")
+	if got := autoCacheGet(key); got != "https" {
+		t.Fatalf("cache after wrong evict: got %q", got)
+	}
+	autoCacheEvict(key, "https")
+	if got := autoCacheGet(key); got != "" {
+		t.Fatalf("cache after evict: got %q", got)
+	}
 }
