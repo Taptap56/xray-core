@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package xray.proxy.masterdns;
+option csharp_namespace = "Xray.Proxy.Masterdns";
+option go_package = "github.com/xtls/xray-core/proxy/masterdns";
+option java_package = "com.xray.proxy.masterdns";
+option java_multiple_files = true;
+
+// Config is the configuration of the MasterDnsVPN outbound: an
+// in-process MasterDnsVPN client (vendored under
+// proxy/masterdns/internal, see NOTICE.md) that tunnels TCP streams
+// over DNS queries to a MasterDnsVPN server. The client exposes a
+// local SOCKS5 listener on an ephemeral loopback port; this outbound
+// dials that listener and issues a SOCKS5 CONNECT per connection, so
+// the destination address is honoured (unlike the DNSTT outbound's
+// fixed inner port). It can be used directly as an outbound or as a
+// dialerProxy for another outbound (e.g. VMess/VLESS over SlowDNS).
+message Config {
+  // MasterDnsVPN tunnel domain (NS), e.g. "mdns.example.com".
+  string domain = 1;
+  // MasterDnsVPN encryption key (shared secret, server's key).
+  string key = 2;
+  // Data encryption method: 0 = NONE, 1 = XOR, 2 = ChaCha20,
+  // 3 = AES-128-GCM, 4 = AES-192-GCM, 5 = AES-256-GCM.
+  // Must match the server. Default 0 (NONE) is the proto3 zero value;
+  // callers should set it explicitly (our server uses 2).
+  uint32 method = 3;
+  // DNS resolver IPs (optionally "ip:port") the client sends tunnel
+  // queries to. Empty means ["1.1.1.1"].
+  repeated string resolvers = 4;
+}

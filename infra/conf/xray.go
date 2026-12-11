@@ -59,6 +59,7 @@ var (
 		"wireguard":   func() interface{} { return &WireGuardConfig{IsClient: true} },
 		"ssh":         func() interface{} { return new(SSHClientConfig) },
 		"dnstt":       func() interface{} { return new(DNSTTClientConfig) },
+		"masterdns":   func() interface{} { return new(MasterDnsClientConfig) },
 	}, "protocol", "settings")
 )
 
