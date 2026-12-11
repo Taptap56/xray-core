@@ -74,9 +74,31 @@ func New(name, rawLevel string) *Logger {
 	return NewWithFile(name, rawLevel, "")
 }
 
+// TAPTAP-FORK: consoleWriterOverride lets an in-process embedder
+// (xray-core proxy/masterdns outbound) redirect client log lines into
+// the host's log system instead of stdout, which is invisible inside
+// an Android app. Set before creating the client; nil = stdout.
+var (
+	consoleWriterOverrideMu sync.RWMutex
+	consoleWriterOverride   io.Writer
+)
+
+// SetConsoleWriter is a TAPTAP-FORK addition: see above. Passing nil
+// restores stdout for subsequently created loggers.
+func SetConsoleWriter(w io.Writer) {
+	consoleWriterOverrideMu.Lock()
+	consoleWriterOverride = w
+	consoleWriterOverrideMu.Unlock()
+}
+
 func NewWithFile(name, rawLevel, filePath string) *Logger {
 	appName := "[" + name + "]"
 	var consoleWriter io.Writer = os.Stdout
+	consoleWriterOverrideMu.RLock()
+	if consoleWriterOverride != nil {
+		consoleWriter = consoleWriterOverride
+	}
+	consoleWriterOverrideMu.RUnlock()
 	var fileWriter *os.File
 
 	if filePath != "" {
@@ -87,11 +109,12 @@ func NewWithFile(name, rawLevel, filePath string) *Logger {
 	}
 
 	return &Logger{
-		name:           name,
-		level:          parseLevel(rawLevel),
-		consoleWriter:  consoleWriter,
-		fileWriter:     fileWriter,
-		color:          shouldUseColor(),
+		name:          name,
+		level:         parseLevel(rawLevel),
+		consoleWriter: consoleWriter,
+		fileWriter:    fileWriter,
+		// TAPTAP-FORK: no ANSI colours into an embedder's log system.
+		color:          consoleWriter == io.Writer(os.Stdout) && shouldUseColor(),
 		appNameText:    appName,
 		appNameColored: "\x1b[36m" + appName + "\x1b[0m",
 	}

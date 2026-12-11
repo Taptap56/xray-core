@@ -1,8 +1,8 @@
 // Package masterdns implements a MasterDnsVPN outbound for Xray.
 //
 // The MasterDnsVPN client (vendored under ./internal, see NOTICE.md)
-// runs in-process: on the first Process call it is started lazily in
-// a goroutine, performs its MTU tests and session init against the
+// runs in-process: it is started (pre-warmed) as soon as the outbound
+// is created, performs its MTU tests and session init against the
 // MasterDnsVPN server over DNS, then exposes a SOCKS5 listener on an
 // ephemeral loopback port (127.0.0.1:0). Each Process call dials that
 // listener and issues a SOCKS5 CONNECT to the real destination, so
@@ -19,12 +19,12 @@
 // disallowed from the VPN in CoreVpnService, so in-process sockets
 // bypass the TUN instead of looping into it.
 //
-// Limitations:
-//   - TCP only. Upstream's SOCKS5 UDP ASSOCIATE only forwards DNS
-//     (port 53) queries through its local DNS path, not general UDP,
-//     so UDP destinations are rejected with a clear error instead of
-//     being silently dropped. (DNS itself is served by Xray's own
-//     DNS outbound, not by this handler.)
+// UDP: upstream's SOCKS5 UDP ASSOCIATE only forwards DNS (port 53),
+// so general UDP is carried as UDP-over-TCP through the tunnel to a
+// small relay on the server's loopback (127.0.0.1:7301, see udp.go
+// and cmd/udprelay). That only works against a MasterDnsVPN server
+// that runs the relay; against other servers UDP fails with a clear
+// error while TCP keeps working.
 package masterdns
 
 import (
@@ -47,11 +47,38 @@ import (
 	"github.com/xtls/xray-core/features/policy"
 	mdclient "github.com/xtls/xray-core/proxy/masterdns/internal/client"
 	mdconfig "github.com/xtls/xray-core/proxy/masterdns/internal/config"
+	mdlogger "github.com/xtls/xray-core/proxy/masterdns/internal/logger"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
+// logWriter forwards vendored-client log lines into the xray log
+// (stdout is invisible inside the Android app). INFO/DEBUG lines go
+// to xray Info (visible with loglevel=info), WARN/ERROR lines to
+// xray Warning/Error so failures show at the default loglevel too.
+// Lines never contain the encryption key: the client does not log it.
+type logWriter struct{}
+
+func (logWriter) Write(p []byte) (int, error) {
+	for _, line := range strings.Split(strings.TrimRight(string(p), "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.Contains(line, "[ERROR]"):
+			errors.LogError(context.Background(), line)
+		case strings.Contains(line, "[WARN]"):
+			errors.LogWarning(context.Background(), line)
+		default:
+			errors.LogInfo(context.Background(), line)
+		}
+	}
+	return len(p), nil
+}
+
 func init() {
+	mdlogger.SetConsoleWriter(logWriter{})
 	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
 		c, err := NewClient(ctx, config.(*Config))
 		if err != nil {
@@ -61,11 +88,17 @@ func init() {
 	}))
 }
 
-// socksReadyTimeout bounds how long the first Process call waits for
-// the MasterDnsVPN client to finish MTU tests + session init and open
-// its SOCKS5 listener. DNS tunnels are slow to start; 60s matches the
-// order of magnitude of upstream's own retry budgets.
+// socksReadyTimeout bounds how long a Process call waits for the
+// (pre-warmed) MasterDnsVPN client to finish MTU tests + session
+// init and open its SOCKS5 listener. DNS tunnels are slow to start;
+// 60s matches the order of magnitude of upstream's own retry budgets.
 const socksReadyTimeout = 60 * time.Second
+
+// restartDelay is the pause before the supervisor relaunches the
+// client after Run returns unexpectedly. Run itself already retries
+// MTU tests and session init internally, so it only returns on
+// shutdown or a fatal async-runtime launch failure.
+const restartDelay = 5 * time.Second
 
 // socksHandshakeTimeout bounds the SOCKS5 CONNECT handshake. The
 // vendored client only replies after the server has connected to the
@@ -79,11 +112,15 @@ type Client struct {
 	config        *Config
 	policyManager policy.Manager
 
-	mu     sync.Mutex
-	md     *mdclient.Client
-	cancel context.CancelFunc
-	done   chan error // receives md.Run's result, buffered 1
-	closed bool
+	mu      sync.Mutex
+	md      *mdclient.Client
+	cancel  context.CancelFunc
+	done    chan struct{} // closed when the current md.Run returns
+	runErr  error         // md.Run's result, valid once done is closed
+	closed  bool
+	closeCh chan struct{} // closed by Close, stops the supervisor
+
+	relayDest xnet.Destination // UDP relay destination that worked (udp.go)
 }
 
 // buildClientConfig maps the outbound settings onto a finalized
@@ -107,7 +144,9 @@ func buildClientConfig(config *Config) (mdconfig.ClientConfig, error) {
 		}
 	}
 	if len(resolvers) == 0 {
-		resolvers = []string{"1.1.1.1"}
+		// Same trio the official CLI is proven with; a single
+		// resolver makes startup hostage to one anycast path.
+		resolvers = []string{"1.1.1.1", "1.0.0.1", "8.8.8.8"}
 	}
 
 	cfg := mdconfig.DefaultClientConfig()
@@ -125,7 +164,20 @@ func buildClientConfig(config *Config) (mdconfig.ClientConfig, error) {
 	cfg.InteractiveStatsEnabled = false
 	cfg.RuntimeStatsIntervalSeconds = 0
 	cfg.FDControlUnixSocket = "" // see package comment: app bypasses TUN
-	cfg.LogLevel = "WARN"        // upstream logger writes to stdout; keep it quiet
+	// Fast startup (fix23): the burst tests only rank resolvers and
+	// cost many DNS round trips before the session even starts;
+	// with 2-3 known-good resolvers they are not worth delaying the
+	// first connection. A 1s MTU probe timeout halves the worst
+	// case per probe round vs upstream's 2s. Protocol semantics and
+	// MaxDownloadMTU (500) are unchanged.
+	cfg.MicroBurstTestEnabled = false
+	cfg.RecheckBurstTestEnabled = false
+	cfg.MTUTestTimeout = 1.0
+	cfg.MTUTestRetries = 2
+	cfg.MaxDownloadMTU = 500
+	// INFO so MTU/session progress is visible in the xray log
+	// (forwarded by logWriter; set loglevel=info to see it).
+	cfg.LogLevel = "INFO"
 
 	finalized, err := mdconfig.FinalizeClientConfigWithResolvers(cfg, resolvers)
 	if err != nil {
@@ -134,9 +186,13 @@ func buildClientConfig(config *Config) (mdconfig.ClientConfig, error) {
 	return finalized, nil
 }
 
-// NewClient creates a MasterDnsVPN outbound handler from its config.
-// It validates the settings but does not start the tunnel yet: the
-// MasterDnsVPN client starts lazily on the first Process call.
+// NewClient creates a MasterDnsVPN outbound handler from its config
+// and immediately pre-warms the tunnel (MTU tests + session init run
+// in the background), so by the time the user connects or runs a
+// delay test the SOCKS5 listener is usually already up. Previously
+// the client started lazily on the first Process call, which put
+// the whole startup inside the delay test's 12s budget and timed
+// out on mobile networks before a session was even established.
 func NewClient(ctx context.Context, config *Config) (*Client, error) {
 	if config == nil {
 		return nil, errors.New("masterdns: nil config")
@@ -144,34 +200,32 @@ func NewClient(ctx context.Context, config *Config) (*Client, error) {
 	if _, err := buildClientConfig(config); err != nil {
 		return nil, err
 	}
-	c := &Client{config: config}
+	c := &Client{config: config, closeCh: make(chan struct{})}
 	if err := core.RequireFeatures(ctx, func(pm policy.Manager) error {
 		c.policyManager = pm
 		return nil
 	}); err != nil {
 		return nil, err
 	}
+	c.mu.Lock()
+	err := c.startLocked()
+	c.mu.Unlock()
+	if err != nil {
+		// Pre-warm is best-effort: Process retries the start and
+		// surfaces the error there if it persists.
+		errors.LogWarning(context.Background(), "masterdns: pre-warm start failed (will retry on first connection): ", err)
+	}
 	return c, nil
 }
 
-// startLocked launches the MasterDnsVPN client goroutine if it is not
-// running yet. Caller must hold c.mu.
+// startLocked launches the MasterDnsVPN client goroutine plus its
+// supervisor if not running yet. Caller must hold c.mu.
 func (c *Client) startLocked() error {
 	if c.closed {
 		return errors.New("masterdns: outbound is closed")
 	}
 	if c.md != nil {
-		select {
-		case err := <-c.done:
-			// Previous run died (e.g. async runtime failed to launch);
-			// fall through and restart it.
-			errors.LogWarning(context.Background(), "masterdns: client exited, restarting: ", err)
-			c.md = nil
-			c.cancel = nil
-			c.done = nil
-		default:
-			return nil // already running
-		}
+		return nil // already running (supervisor clears it on death)
 	}
 	cfg, err := buildClientConfig(c.config)
 	if err != nil {
@@ -182,48 +236,102 @@ func (c *Client) startLocked() error {
 		return errors.New("masterdns: client bootstrap failed").Base(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
+	done := make(chan struct{})
 	c.md = md
 	c.cancel = cancel
 	c.done = done
-	go func() { done <- md.Run(ctx) }()
+	c.runErr = nil
+	// Warning severity so the milestones are visible at the app's
+	// default loglevel=warning. Domain/resolvers only, never the key.
+	errors.LogWarning(context.Background(), "masterdns: starting tunnel (pre-warm): domain=", strings.TrimSpace(c.config.Domain), " resolvers=", cfg.Resolvers, " — MTU test + session init running")
+	go func() {
+		err := md.Run(ctx)
+		c.mu.Lock()
+		if c.done == done {
+			c.runErr = err
+		}
+		c.mu.Unlock()
+		close(done)
+	}()
+	go c.supervise(md, done)
+	go c.logWhenReady(md, done)
 	return nil
 }
 
-// socksAddr starts the client if needed and waits until its SOCKS5
-// listener is up, returning the listener address. The listener only
-// opens after MTU tests + session init, hence the long timeout; the
-// wait also aborts early if the client goroutine dies or ctx ends.
-func (c *Client) socksAddr(ctx context.Context) (string, error) {
+// supervise restarts the client if Run returns while the outbound is
+// still open (fatal async-runtime failure; ordinary MTU/session
+// failures retry inside Run and never reach here).
+func (c *Client) supervise(md *mdclient.Client, done chan struct{}) {
+	<-done
 	c.mu.Lock()
-	err := c.startLocked()
-	md, done := c.md, c.done
-	c.mu.Unlock()
-	if err != nil {
-		return "", err
+	if c.closed || c.md != md {
+		c.mu.Unlock()
+		return
 	}
+	err := c.runErr
+	c.md = nil
+	c.cancel = nil
+	c.done = nil
+	c.mu.Unlock()
+	errors.LogWarning(context.Background(), "masterdns: client exited (", err, "), restarting in ", restartDelay)
+	select {
+	case <-c.closeCh:
+		return
+	case <-time.After(restartDelay):
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.startLocked(); err != nil && !c.closed {
+		errors.LogWarning(context.Background(), "masterdns: restart failed (will retry on next connection): ", err)
+	}
+}
 
+// logWhenReady logs once when the SOCKS5 listener comes up, i.e. MTU
+// tests passed and the session is established.
+func (c *Client) logWhenReady(md *mdclient.Client, done chan struct{}) {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if addr := md.SocksAddr(); addr != "" {
+			errors.LogWarning(context.Background(), "masterdns: session established, SOCKS5 ready at ", addr)
+			return
+		}
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// socksAddr starts the client if needed (normally already
+// pre-warmed) and waits until its SOCKS5 listener is up, returning
+// the listener address. If a run dies and the supervisor restarts
+// it, the wait simply continues against the new run until the
+// timeout; ctx cancellation aborts early.
+func (c *Client) socksAddr(ctx context.Context) (string, error) {
 	deadline := time.NewTimer(socksReadyTimeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if addr := md.SocksAddr(); addr != "" {
-			return addr, nil
+		c.mu.Lock()
+		err := c.startLocked()
+		md := c.md
+		c.mu.Unlock()
+		if err != nil {
+			return "", err
+		}
+		if md != nil {
+			if addr := md.SocksAddr(); addr != "" {
+				return addr, nil
+			}
 		}
 		select {
-		case err := <-done:
-			// Put the result back so Close/next start observe the
-			// same dead run instead of a drained channel.
-			done <- err
-			if err != nil {
-				return "", errors.New("masterdns: client exited before SOCKS5 listener was ready").Base(err)
-			}
-			return "", errors.New("masterdns: client exited before SOCKS5 listener was ready")
 		case <-ctx.Done():
-			return "", errors.New("masterdns: waiting for SOCKS5 listener").Base(ctx.Err())
+			return "", errors.New("masterdns: waiting for SOCKS5 listener (tunnel still starting: MTU test/session init)").Base(ctx.Err())
 		case <-deadline.C:
-			return "", errors.New("masterdns: SOCKS5 listener not ready after ", socksReadyTimeout, " (MTU test/session init still failing? check domain, key, method and resolvers)")
+			return "", errors.New("masterdns: SOCKS5 listener not ready after ", socksReadyTimeout, " (MTU test/session init still failing? check domain, key, method and resolvers; set loglevel=info for client progress)")
 		case <-ticker.C:
 		}
 	}
@@ -324,6 +432,7 @@ func socks5Connect(conn net.Conn, destination xnet.Destination) error {
 
 // Close stops the MasterDnsVPN client and waits for its Run loop to
 // finish (bounded, so a wedged tunnel cannot hang core shutdown).
+// The supervisor observes closed/closeCh and does not restart it.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -331,6 +440,7 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
+	close(c.closeCh)
 	cancel, done := c.cancel, c.done
 	c.mu.Unlock()
 
@@ -358,9 +468,9 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	destination := ob.Target
 
 	if destination.Network == xnet.Network_UDP {
-		// Upstream UDP ASSOCIATE is DNS-only (port 53); there is no
-		// general UDP channel. See package comment.
-		return errors.New("masterdns: UDP is not supported by the MasterDnsVPN outbound (upstream SOCKS5 UDP ASSOCIATE forwards DNS only)")
+		// General UDP via UDP-over-TCP to the server-side relay.
+		// See udp.go and the package comment.
+		return c.processUDP(ctx, link, destination)
 	}
 
 	socksAddr, err := c.socksAddr(ctx)

@@ -26,6 +26,13 @@ message Config {
   // callers should set it explicitly (our server uses 2).
   uint32 method = 3;
   // DNS resolver IPs (optionally "ip:port") the client sends tunnel
-  // queries to. Empty means ["1.1.1.1"].
+  // queries to. Empty means ["1.1.1.1","1.0.0.1","8.8.8.8"].
   repeated string resolvers = 4;
+  // UDP relay address on the server, "ip" or "ip:port" (default
+  // port 7301), reached through the tunnel for general UDP (see
+  // udp.go). Empty means derive it: the domain's NS glue, then
+  // ns1.<parent domain>, then 127.0.0.1. The server refuses
+  // loopback/private CONNECTs, so this is normally the server's
+  // public IP.
+  string relay = 5;
 }

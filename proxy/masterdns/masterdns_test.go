@@ -37,7 +37,7 @@ func TestNewClientRejectsBadSettings(t *testing.T) {
 
 // TestBuildClientConfigDefaults checks the in-process mapping:
 // ephemeral loopback SOCKS5, no file-writing features, no fd-control
-// socket, quiet logger, default resolver.
+// socket, INFO logger, fast-startup MTU settings, default resolvers.
 func TestBuildClientConfigDefaults(t *testing.T) {
 	cfg, err := buildClientConfig(&Config{Domain: "mdns.example.com", Key: "k", Method: 2})
 	if err != nil {
@@ -53,8 +53,16 @@ func TestBuildClientConfigDefaults(t *testing.T) {
 	if cfg.FDControlUnixSocket != "" {
 		t.Fatal("FDControlUnixSocket must be empty (app bypasses TUN)")
 	}
-	if cfg.LogLevel != "WARN" {
+	if cfg.LogLevel != "INFO" {
 		t.Fatalf("unexpected log level %q", cfg.LogLevel)
+	}
+	// fix23 fast startup: no burst tests, 1s MTU probe, MTU cap kept.
+	if cfg.MicroBurstTestEnabled || cfg.RecheckBurstTestEnabled {
+		t.Fatal("burst tests must be off for fast startup")
+	}
+	if cfg.MTUTestTimeout != 1.0 || cfg.MTUTestRetries != 2 || cfg.MaxDownloadMTU != 500 {
+		t.Fatalf("unexpected MTU settings: timeout=%v retries=%d maxDown=%d",
+			cfg.MTUTestTimeout, cfg.MTUTestRetries, cfg.MaxDownloadMTU)
 	}
 	if len(cfg.Domains) != 1 || cfg.Domains[0] != "mdns.example.com" {
 		t.Fatalf("unexpected domains %v", cfg.Domains)
@@ -62,8 +70,14 @@ func TestBuildClientConfigDefaults(t *testing.T) {
 	if cfg.DataEncryptionMethod != 2 {
 		t.Fatalf("unexpected method %d", cfg.DataEncryptionMethod)
 	}
-	if len(cfg.Resolvers) != 1 || cfg.Resolvers[0].IP != "1.1.1.1" || cfg.Resolvers[0].Port != 53 {
+	wantResolvers := []string{"1.1.1.1", "1.0.0.1", "8.8.8.8"}
+	if len(cfg.Resolvers) != len(wantResolvers) {
 		t.Fatalf("unexpected default resolvers %+v", cfg.Resolvers)
+	}
+	for i, want := range wantResolvers {
+		if cfg.Resolvers[i].IP != want || cfg.Resolvers[i].Port != 53 {
+			t.Fatalf("default resolver %d = %+v, want %s:53", i, cfg.Resolvers[i], want)
+		}
 	}
 	if cfg.TunnelProcessWorkers < 1 {
 		t.Fatal("finalize must derive TunnelProcessWorkers (default config has 0)")

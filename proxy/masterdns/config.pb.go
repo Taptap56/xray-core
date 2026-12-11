@@ -42,8 +42,15 @@ type Config struct {
 	// callers should set it explicitly (our server uses 2).
 	Method uint32 `protobuf:"varint,3,opt,name=method,proto3" json:"method,omitempty"`
 	// DNS resolver IPs (optionally "ip:port") the client sends tunnel
-	// queries to. Empty means ["1.1.1.1"].
-	Resolvers     []string `protobuf:"bytes,4,rep,name=resolvers,proto3" json:"resolvers,omitempty"`
+	// queries to. Empty means ["1.1.1.1","1.0.0.1","8.8.8.8"].
+	Resolvers []string `protobuf:"bytes,4,rep,name=resolvers,proto3" json:"resolvers,omitempty"`
+	// UDP relay address on the server, "ip" or "ip:port" (default
+	// port 7301), reached through the tunnel for general UDP (see
+	// udp.go). Empty means derive it: the domain's NS glue, then
+	// ns1.<parent domain>, then 127.0.0.1. The server refuses
+	// loopback/private CONNECTs, so this is normally the server's
+	// public IP.
+	Relay         string `protobuf:"bytes,5,opt,name=relay,proto3" json:"relay,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -106,16 +113,24 @@ func (x *Config) GetResolvers() []string {
 	return nil
 }
 
+func (x *Config) GetRelay() string {
+	if x != nil {
+		return x.Relay
+	}
+	return ""
+}
+
 var File_proxy_masterdns_config_proto protoreflect.FileDescriptor
 
 const file_proxy_masterdns_config_proto_rawDesc = "" +
 	"\n" +
-	"\x1cproxy/masterdns/config.proto\x12\x14xray.proxy.masterdns\"h\n" +
+	"\x1cproxy/masterdns/config.proto\x12\x14xray.proxy.masterdns\"~\n" +
 	"\x06Config\x12\x16\n" +
 	"\x06domain\x18\x01 \x01(\tR\x06domain\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x16\n" +
 	"\x06method\x18\x03 \x01(\rR\x06method\x12\x1c\n" +
-	"\tresolvers\x18\x04 \x03(\tR\tresolversB^\n" +
+	"\tresolvers\x18\x04 \x03(\tR\tresolvers\x12\x14\n" +
+	"\x05relay\x18\x05 \x01(\tR\x05relayB^\n" +
 	"\x18com.xray.proxy.masterdnsP\x01Z)github.com/xtls/xray-core/proxy/masterdns\xaa\x02\x14Xray.Proxy.Masterdnsb\x06proto3"
 
 var (

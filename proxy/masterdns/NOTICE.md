@@ -47,9 +47,15 @@ verbatim into `test_helpers_test.go`).
    instead of a fixed port. Listener behaviour is otherwise
    unchanged.
 
-Everything else — `proxy/masterdns/masterdns.go`, `config.proto`,
-`infra/conf/masterdns.go` — is original xray-core fork code, not
-part of MasterDnsVPN.
+4. `internal/logger/logger.go`: added `SetConsoleWriter` so the
+   embedder can redirect client log lines into the xray log instead
+   of stdout (invisible inside an Android app); colours are disabled
+   when a writer is set. Log content/format unchanged.
+
+Everything else — `proxy/masterdns/masterdns.go`, `udp.go`,
+`cmd/udprelay/` (server-side UDP-over-TCP relay, original fork code),
+`config.proto`, `infra/conf/masterdns.go` — is original xray-core
+fork code, not part of MasterDnsVPN.
 
 Six upstream tests were removed from the vendored copies because they
 fail identically in the unmodified MasterDnsVPN tree in this

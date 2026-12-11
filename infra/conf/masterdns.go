@@ -15,13 +15,14 @@ import (
 //	 "resolvers":["1.1.1.1","1.0.0.1"]}
 //
 // method: 0=NONE, 1=XOR, 2=ChaCha20, 3=AES-128-GCM, 4=AES-192-GCM,
-// 5=AES-256-GCM. Empty resolvers means ["1.1.1.1"] (applied by the
+// 5=AES-256-GCM. Empty resolvers means the default trio (applied by the
 // outbound handler).
 type MasterDnsClientConfig struct {
 	Domain    string   `json:"domain"`
 	Key       string   `json:"key"`
 	Method    uint32   `json:"method"`
 	Resolvers []string `json:"resolvers"`
+	Relay     string   `json:"relay"`
 }
 
 // Build implements Buildable.
@@ -40,6 +41,7 @@ func (v *MasterDnsClientConfig) Build() (proto.Message, error) {
 		Key:       v.Key,
 		Method:    v.Method,
 		Resolvers: v.Resolvers,
+		Relay:     v.Relay,
 	}
 	return config, nil
 }
