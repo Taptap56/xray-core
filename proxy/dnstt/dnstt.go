@@ -60,6 +60,15 @@ type Client struct {
 // XRAY mode ("sessions": 4). The SSH path keeps a single session.
 const dnsttOutboundSessions = 4
 
+// outboundSessions returns the parallel session count: the entry's
+// "sessions=N" tuning (v7-fix19) or dnsttOutboundSessions.
+func outboundSessions(recordType string) int {
+	if _, t := dnstt.SplitTuning(recordType); t.Sessions > 0 {
+		return t.Sessions
+	}
+	return dnsttOutboundSessions
+}
+
 // NewClient creates a DNSTT outbound handler from its config. It
 // validates the settings but does not dial anything yet: the DNSTT
 // session is established lazily on the first Process call.
@@ -67,7 +76,7 @@ func NewClient(ctx context.Context, config *Config) (*Client, error) {
 	if config == nil {
 		return nil, errors.New("dnstt: nil config")
 	}
-	dialer, err := dnstt.NewDialerWithSessions(config.Ns, config.Pubkey, config.Resolver, int(config.KcpWindow), config.RecordType, dnsttOutboundSessions)
+	dialer, err := dnstt.NewDialerWithSessions(config.Ns, config.Pubkey, config.Resolver, int(config.KcpWindow), config.RecordType, outboundSessions(config.RecordType))
 	if err != nil {
 		return nil, errors.New("dnstt: invalid settings").Base(err)
 	}

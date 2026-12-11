@@ -151,7 +151,13 @@ func NewSession(transport net.PacketConn, remote net.Addr, cfg SessionConfig) (*
 	// v7-fix13: turbo mode like 1FTunnel's libdnstt, SetNoDelay(1,10,2,1):
 	// min RTO 30 ms, gentler RTO backoff, fast retransmit after 2
 	// duplicate ACKs. Stock dnstt uses (0,0,0,1).
-	kcpConn.SetNoDelay(1, 10, 2, 1)
+	tu := currentTuning()
+	kcpConn.SetNoDelay(tu.NoDelay, tu.Interval, tu.Resend, 1)
+	// The packet queues drop silently when full, so the window must
+	// stay well below them (v7-fix19: at most half the queue).
+	if limit := queueSize() / 2; window > limit {
+		window = limit
+	}
 	kcpConn.SetWindowSize(window, window)
 	if !kcpConn.SetMtu(mtu) {
 		cleanup()

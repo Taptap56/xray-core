@@ -11,7 +11,7 @@ import "errors"
 // uses 8192 for both queues). The queues silently DROP when full, so
 // they must stay well above the KCP window (default 4096), otherwise
 // KCP bursts are cut and recover only through RTO.
-const QueueSize = 8192
+const QueueSize = 16384
 
 var errClosedPacketConn = errors.New("operation on closed connection")
 var errNotImplemented = errors.New("not implemented")

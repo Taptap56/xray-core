@@ -127,7 +127,7 @@ func (inner *remoteMapInner) Lookup(addr net.Addr, now time.Time) *remoteRecord 
 		record = &remoteRecord{
 			Addr:      addr,
 			LastSeen:  now,
-			SendQueue: make(chan []byte, QueueSize),
+			SendQueue: make(chan []byte, queueSize()),
 			Stash:     make(chan []byte, 1),
 		}
 		heap.Push(inner, record)

@@ -254,8 +254,8 @@ func nextPacket(r *bytes.Reader) ([]byte, error) {
 // network, then we don't poll again, which decreases the effective in-flight
 // window.
 func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
-	maxPolls := maxPollsSingle
-	if m, ok := transport.(*multiResolverConn); ok && len(m.addrs) > 1 {
+	maxPolls := currentTuning().MaxPolls
+	if m, ok := transport.(*multiResolverConn); ok && len(m.addrs) > 1 && maxPolls > maxPollsMulti {
 		maxPolls = maxPollsMulti
 	}
 	for {
@@ -416,8 +416,8 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 			{
 				Name:  Name{},
 				Type:  RRTypeOPT,
-				Class: ednsUDPPayloadSize, // requester's UDP payload size
-				TTL:   0,    // extended RCODE and flags
+				Class: uint16(currentTuning().EDNS), // requester's UDP payload size
+				TTL:   0,                            // extended RCODE and flags
 				Data:  []byte{},
 			},
 		},

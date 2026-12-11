@@ -96,6 +96,10 @@ func NewDialer(ns, pubkeyHex, resolver string, kcpWindow int) (*Dialer, error) {
 // type ("txt", "null", "1f"/"svcb" or "https"/"1ft2"; anything else
 // is rejected at session time by recordTypeCode).
 func NewDialerWithRecordType(ns, pubkeyHex, resolver string, kcpWindow int, recordType string) (*Dialer, error) {
+	// v7-fix19: "<type>;key=value;..." carries optional tuning (see
+	// tuning.go); a plain type string leaves the defaults.
+	recordType, tuning := SplitTuning(recordType)
+	ApplyTuning(tuning)
 	ns = strings.TrimSpace(ns)
 	if ns == "" {
 		return nil, errors.New("dnstt: empty NS domain")

@@ -48,7 +48,7 @@ func NewQueuePacketConn(localAddr net.Addr, timeout time.Duration) *QueuePacketC
 	return &QueuePacketConn{
 		remotes:   NewRemoteMap(timeout),
 		localAddr: localAddr,
-		recvQueue: make(chan taggedPacket, QueueSize),
+		recvQueue: make(chan taggedPacket, queueSize()),
 		closed:    make(chan struct{}),
 	}
 }
