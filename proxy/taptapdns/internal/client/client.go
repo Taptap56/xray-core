@@ -130,7 +130,11 @@ func (c *Config) applyDefaults() error {
 		c.DownMTU = 905
 	}
 	if c.Window <= 0 {
-		c.Window = 512
+		// fix37: 512 -> 1024. Safe now that the client actually
+		// proposes its window in Hello (see client.go hello()) so
+		// the server stops hard-capping the negotiated window at
+		// 512 for what it used to think was a legacy client.
+		c.Window = 1024
 	}
 	if !c.KCPNoDelaySet {
 		c.KCPNoDelay = 1
@@ -402,6 +406,12 @@ func (s *Session) hello(ctx context.Context) (*generation, error) {
 		FECPar:  byte(s.cfg.FECParity),
 		Workers: byte(min(s.cfg.Workers, 255)),
 		Record:  s.cfg.RecordType,
+		// fix37: propose the configured window. Previously left at
+		// the zero value, which made the server treat every client
+		// as "legacy" and hard-cap the negotiated window at 512
+		// (server.go: hello.Window == 0 && window > 512 => 512),
+		// regardless of -window on either side.
+		Window: uint16(s.cfg.Window),
 	}
 	frame := wire.Frame{Session: sessionID, Flags: wire.FlagHello, Seq: 0, Payload: hello.Marshal()}
 	ciphertext, err := s.codec.Encrypt(frame.Marshal())
@@ -660,7 +670,12 @@ func (s *Session) dispatch(gen *generation, dataJobs, pollJobs chan<- queryJob) 
 			return
 		}
 		downAge := time.Since(time.Unix(0, gen.lastDown.Load()))
-		if now := time.Now(); now.Sub(rateAt) >= 300*time.Millisecond {
+		// fix37: sample every 80ms instead of 300ms. At 300ms, a
+		// burst waking from idle took up to 300ms before downRate
+		// reflected it, so the poll cap stayed throttled at 8
+		// (the downAge<2s bucket) instead of opening to workers/2
+		// right when data actually started flowing.
+		if now := time.Now(); now.Sub(rateAt) >= 80*time.Millisecond {
 			downRate = float64(gen.downFrames.Load()-rateCount) / now.Sub(rateAt).Seconds()
 			rateAt, rateCount = now, gen.downFrames.Load()
 		}

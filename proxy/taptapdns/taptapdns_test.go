@@ -63,7 +63,7 @@ func TestBuildClientConfigDefaults(t *testing.T) {
 		}
 	}
 	if cfg.Workers != 256 || cfg.FECData != 10 || cfg.FECParity != 0 || !cfg.FECSet ||
-		cfg.Window != 512 || cfg.KCPInterval != 10 || cfg.KCPResend != 2 ||
+		cfg.Window != 1024 || cfg.KCPInterval != 10 || cfg.KCPResend != 2 ||
 		cfg.DownMTU != 905 || cfg.ReorderHoldMs != 10 || cfg.ReorderMaxPending != 4096 ||
 		cfg.ResolverMode != tdclient.ResolverSticky || !cfg.BlockQUIC {
 		t.Fatalf("unexpected engine defaults: %s", tuningSummary(cfg))
@@ -145,7 +145,7 @@ func TestTuningOldMasterDnsString(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Workers != 256 || cfg.FECData != 10 || cfg.FECParity != 0 ||
-		cfg.Window != 512 || cfg.DownMTU != 905 || !cfg.BlockQUIC {
+		cfg.Window != 1024 || cfg.DownMTU != 905 || !cfg.BlockQUIC {
 		t.Fatalf("old tuning leaked into config: %s", tuningSummary(cfg))
 	}
 }
