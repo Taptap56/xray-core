@@ -195,6 +195,11 @@ func BuildTXTResponsePacket(questionPacket []byte, answerName string, answerPayl
 	if len(answerPayloads) == 1 {
 		return buildSingleTXTResponsePacket(questionPacket, answerName, answerPayloads[0])
 	}
+	return buildAnswerResponsePacket(questionPacket, answerName, Enums.DNS_RECORD_TYPE_TXT, answerPayloads)
+}
+
+// TAPTAP-FORK: generic multi-answer response builder (TXT or SVCB/HTTPS).
+func buildAnswerResponsePacket(questionPacket []byte, answerName string, rrType uint16, answerPayloads [][]byte) ([]byte, error) {
 
 	if len(questionPacket) < dnsHeaderSize {
 		return nil, ErrPacketTooShort
@@ -238,7 +243,7 @@ func BuildTXTResponsePacket(questionPacket []byte, answerName string, answerPayl
 		} else {
 			offset += copy(response[offset:], nameBytes)
 		}
-		binary.BigEndian.PutUint16(response[offset:offset+2], Enums.DNS_RECORD_TYPE_TXT)
+		binary.BigEndian.PutUint16(response[offset:offset+2], rrType)
 		binary.BigEndian.PutUint16(response[offset+2:offset+4], Enums.DNSQ_CLASS_IN)
 		binary.BigEndian.PutUint32(response[offset+4:offset+8], 0)
 		binary.BigEndian.PutUint16(response[offset+8:offset+10], uint16(len(payload)))
@@ -274,6 +279,20 @@ func BuildVPNResponsePacket(questionPacket []byte, answerName string, packet Vpn
 	if baseEncode {
 		maxChunk = maxTXTEncodedChunk
 	}
+	// TAPTAP-FORK: SVCB/HTTPS (1F/1FT2) transport — answer with the
+	// same chunk payloads carried in SvcParam key 0xff00, SvcPriority
+	// 1, TargetName "." (same encoding as our DNSTT fork).
+	if qType, ok := questionType(questionPacket); ok && (qType == Enums.DNS_RECORD_TYPE_SVCB || qType == Enums.DNS_RECORD_TYPE_HTTPS) {
+		chunks, err := buildRawAnswerChunks(rawFrame, baseEncode)
+		if err != nil {
+			return nil, err
+		}
+		rdata := make([][]byte, 0, len(chunks))
+		for _, chunk := range chunks {
+			rdata = append(rdata, buildSVCBAnswerRData(chunk))
+		}
+		return buildAnswerResponsePacket(questionPacket, answerName, qType, rdata)
+	}
 	if len(rawFrame) <= maxChunk {
 		return buildSingleTXTResponsePacket(questionPacket, answerName, buildTXTAnswerChunk(rawFrame, baseEncode))
 	}
@@ -284,6 +303,77 @@ func BuildVPNResponsePacket(questionPacket []byte, answerName string, packet Vpn
 	}
 
 	return BuildTXTResponsePacket(questionPacket, answerName, answerPayloads)
+}
+
+
+// TAPTAP-FORK: SvcParam key carrying tunnel payload in SVCB/HTTPS answers.
+const svcParamTunnelKey = 0xff00
+
+// TAPTAP-FORK: questionType returns the first question's qtype.
+func questionType(packet []byte) (uint16, bool) {
+	if len(packet) < dnsHeaderSize {
+		return 0, false
+	}
+	header := parseHeader(packet)
+	if header.QDCount == 0 {
+		return 0, false
+	}
+	_, nextOffset, err := parseName(packet, dnsHeaderSize)
+	if err != nil || nextOffset+4 > len(packet) {
+		return 0, false
+	}
+	return binary.BigEndian.Uint16(packet[nextOffset : nextOffset+2]), true
+}
+
+// TAPTAP-FORK: buildSVCBAnswerRData wraps one raw chunk as an
+// SVCB/HTTPS rdata: SvcPriority 1, TargetName ".", one SvcParam
+// 0xff00 with the chunk as value.
+func buildSVCBAnswerRData(chunk []byte) []byte {
+	rdata := make([]byte, 2+1+2+2+len(chunk))
+	binary.BigEndian.PutUint16(rdata[0:2], 1)
+	rdata[2] = 0 // TargetName "."
+	binary.BigEndian.PutUint16(rdata[3:5], svcParamTunnelKey)
+	binary.BigEndian.PutUint16(rdata[5:7], uint16(len(chunk)))
+	copy(rdata[7:], chunk)
+	return rdata
+}
+
+// TAPTAP-FORK: extractSVCBPayload returns the 0xff00 SvcParam value
+// from an SVCB/HTTPS rdata, or nil if absent/malformed.
+func extractSVCBPayload(rData []byte) []byte {
+	if len(rData) < 3 {
+		return nil
+	}
+	// SvcPriority (2) + TargetName (labels until 0; no compression
+	// allowed in SVCB, but tolerate a pointer by bailing out).
+	offset := 2
+	for {
+		if offset >= len(rData) {
+			return nil
+		}
+		labelLen := int(rData[offset])
+		offset++
+		if labelLen == 0 {
+			break
+		}
+		if labelLen&0xC0 != 0 || offset+labelLen > len(rData) {
+			return nil
+		}
+		offset += labelLen
+	}
+	for offset+4 <= len(rData) {
+		key := binary.BigEndian.Uint16(rData[offset : offset+2])
+		valueLen := int(binary.BigEndian.Uint16(rData[offset+2 : offset+4]))
+		offset += 4
+		if offset+valueLen > len(rData) {
+			return nil
+		}
+		if key == svcParamTunnelKey {
+			return rData[offset : offset+valueLen]
+		}
+		offset += valueLen
+	}
+	return nil
 }
 
 func buildSingleTXTResponsePacket(questionPacket []byte, answerName string, answerPayload []byte) ([]byte, error) {
@@ -476,6 +566,22 @@ func BuildTunnelQuestionName(domain string, encodedFrame string) (string, error)
 	return name, nil
 }
 
+
+// TAPTAP-FORK: buildRawAnswerChunks returns the same chunks as
+// buildTXTAnswerChunks but without TXT length prefixes — the form
+// extractTXTAnswerPayloads returns and SVCB/HTTPS values carry.
+func buildRawAnswerChunks(rawFrame []byte, baseEncode bool) ([][]byte, error) {
+	txtChunks, err := buildTXTAnswerChunks(rawFrame, baseEncode)
+	if err != nil {
+		return nil, err
+	}
+	chunks := make([][]byte, 0, len(txtChunks))
+	for _, txtChunk := range txtChunks {
+		chunks = append(chunks, extractTXTBytes(txtChunk))
+	}
+	return chunks, nil
+}
+
 func buildTXTAnswerChunks(rawFrame []byte, baseEncode bool) ([][]byte, error) {
 	maxChunk := maxTXTAnswerPayload
 	if baseEncode {
@@ -597,10 +703,16 @@ func extractTXTAnswerPayloads(parsed Packet) [][]byte {
 
 	payloads := make([][]byte, 0, len(parsed.Answers))
 	for _, answer := range parsed.Answers {
-		if answer.Type != Enums.DNS_RECORD_TYPE_TXT {
+		var raw []byte
+		switch answer.Type {
+		case Enums.DNS_RECORD_TYPE_TXT:
+			raw = extractTXTBytes(answer.RData)
+		case Enums.DNS_RECORD_TYPE_SVCB, Enums.DNS_RECORD_TYPE_HTTPS:
+			// TAPTAP-FORK: payload in SvcParam 0xff00.
+			raw = extractSVCBPayload(answer.RData)
+		default:
 			continue
 		}
-		raw := extractTXTBytes(answer.RData)
 		if len(raw) == 0 {
 			continue
 		}

@@ -170,6 +170,16 @@ func buildClientConfig(config *Config) (mdconfig.ClientConfig, error) {
 	// first connection. A 1s MTU probe timeout halves the worst
 	// case per probe round vs upstream's 2s. Protocol semantics and
 	// MaxDownloadMTU (500) are unchanged.
+	// Record type: default HTTPS (1FT2) — XL filters TXT tunnel
+	// queries to public resolvers, SVCB/HTTPS pass (DNSTT-proven).
+	switch config.RecordType {
+	case 16, 64, 65:
+		cfg.RecordType = int(config.RecordType)
+	case 0:
+		cfg.RecordType = 65
+	default:
+		return mdconfig.ClientConfig{}, errors.New("masterdns: \"record_type\" must be 0/65 (HTTPS 1FT2), 64 (SVCB 1F) or 16 (TXT), got ", config.RecordType)
+	}
 	cfg.MicroBurstTestEnabled = false
 	cfg.RecheckBurstTestEnabled = false
 	cfg.MTUTestTimeout = 1.0

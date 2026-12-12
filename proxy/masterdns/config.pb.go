@@ -50,7 +50,12 @@ type Config struct {
 	// ns1.<parent domain>, then 127.0.0.1. The server refuses
 	// loopback/private CONNECTs, so this is normally the server's
 	// public IP.
-	Relay         string `protobuf:"bytes,5,opt,name=relay,proto3" json:"relay,omitempty"`
+	Relay string `protobuf:"bytes,5,opt,name=relay,proto3" json:"relay,omitempty"`
+	// Tunnel query record type: 0 or 65 = HTTPS ("1FT2", default),
+	// 64 = SVCB ("1F"), 16 = TXT (upstream). Some carriers (XL)
+	// filter TXT tunnel queries to public resolvers while SVCB/HTTPS
+	// pass, as proven by the DNSTT outbound.
+	RecordType    uint32 `protobuf:"varint,6,opt,name=record_type,json=recordType,proto3" json:"record_type,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -120,17 +125,26 @@ func (x *Config) GetRelay() string {
 	return ""
 }
 
+func (x *Config) GetRecordType() uint32 {
+	if x != nil {
+		return x.RecordType
+	}
+	return 0
+}
+
 var File_proxy_masterdns_config_proto protoreflect.FileDescriptor
 
 const file_proxy_masterdns_config_proto_rawDesc = "" +
 	"\n" +
-	"\x1cproxy/masterdns/config.proto\x12\x14xray.proxy.masterdns\"~\n" +
+	"\x1cproxy/masterdns/config.proto\x12\x14xray.proxy.masterdns\"\x9f\x01\n" +
 	"\x06Config\x12\x16\n" +
 	"\x06domain\x18\x01 \x01(\tR\x06domain\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x16\n" +
 	"\x06method\x18\x03 \x01(\rR\x06method\x12\x1c\n" +
 	"\tresolvers\x18\x04 \x03(\tR\tresolvers\x12\x14\n" +
-	"\x05relay\x18\x05 \x01(\tR\x05relayB^\n" +
+	"\x05relay\x18\x05 \x01(\tR\x05relay\x12\x1f\n" +
+	"\vrecord_type\x18\x06 \x01(\rR\n" +
+	"recordTypeB^\n" +
 	"\x18com.xray.proxy.masterdnsP\x01Z)github.com/xtls/xray-core/proxy/masterdns\xaa\x02\x14Xray.Proxy.Masterdnsb\x06proto3"
 
 var (

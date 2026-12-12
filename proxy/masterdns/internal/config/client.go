@@ -56,6 +56,7 @@ type ClientConfig struct {
 	AutoDisableTimeoutWindowSeconds       float64           `toml:"AUTO_DISABLE_TIMEOUT_WINDOW_SECONDS"`
 	FDControlUnixSocket                   string            `toml:"FD_CONTROL_UNIX_SOCKET"`
 	BaseEncodeData                        bool              `toml:"BASE_ENCODE_DATA"`
+	RecordType                            int               `toml:"RECORD_TYPE"` // TAPTAP-FORK: tunnel query qtype 16=TXT, 64=SVCB(1F), 65=HTTPS(1FT2)
 	UploadCompressionType                 int               `toml:"UPLOAD_COMPRESSION_TYPE"`
 	DownloadCompressionType               int               `toml:"DOWNLOAD_COMPRESSION_TYPE"`
 	CompressionMinSize                    int               `toml:"COMPRESSION_MIN_SIZE"`
@@ -192,6 +193,7 @@ func defaultClientConfig() ClientConfig {
 		AutoDisableTimeoutWindowSeconds:       30.0,
 		FDControlUnixSocket:                   "",
 		BaseEncodeData:                        false,
+		RecordType:                            16, // TAPTAP-FORK: TXT default (upstream behaviour)
 		UploadCompressionType:                 compression.TypeOff,
 		DownloadCompressionType:               compression.TypeOff,
 		CompressionMinSize:                    compression.DefaultMinSize,

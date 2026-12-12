@@ -730,7 +730,7 @@ func (c *Client) buildPlannedOutboundFrames(
 		var dnsPacket []byte
 		switch {
 		case firstDNSPacket == nil:
-			dnsPacket, err = DnsParser.BuildTunnelTXTQuestionPacketPrepared(prepared.normalized, prepared.qname, encoded, Enums.DNS_RECORD_TYPE_TXT, EDnsSafeUDPSize)
+			dnsPacket, err = DnsParser.BuildTunnelTXTQuestionPacketPrepared(prepared.normalized, prepared.qname, encoded, c.recordType(), EDnsSafeUDPSize)
 			if err != nil {
 				continue
 			}
@@ -745,7 +745,7 @@ func (c *Client) buildPlannedOutboundFrames(
 			var cached bool
 			dnsPacket, cached = packetByDomain[domain]
 			if !cached {
-				dnsPacket, err = DnsParser.BuildTunnelTXTQuestionPacketPrepared(prepared.normalized, prepared.qname, encoded, Enums.DNS_RECORD_TYPE_TXT, EDnsSafeUDPSize)
+				dnsPacket, err = DnsParser.BuildTunnelTXTQuestionPacketPrepared(prepared.normalized, prepared.qname, encoded, c.recordType(), EDnsSafeUDPSize)
 				if err != nil {
 					continue
 				}

@@ -35,4 +35,9 @@ message Config {
   // loopback/private CONNECTs, so this is normally the server's
   // public IP.
   string relay = 5;
+  // Tunnel query record type: 0 or 65 = HTTPS ("1FT2", default),
+  // 64 = SVCB ("1F"), 16 = TXT (upstream). Some carriers (XL)
+  // filter TXT tunnel queries to public resolvers while SVCB/HTTPS
+  // pass, as proven by the DNSTT outbound.
+  uint32 record_type = 6;
 }

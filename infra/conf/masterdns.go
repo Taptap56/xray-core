@@ -23,6 +23,9 @@ type MasterDnsClientConfig struct {
 	Method    uint32   `json:"method"`
 	Resolvers []string `json:"resolvers"`
 	Relay     string   `json:"relay"`
+	// RecordType: 0 or 65 = HTTPS ("1FT2", default), 64 = SVCB
+	// ("1F"), 16 = TXT. XL filters TXT tunnel queries; SVCB/HTTPS pass.
+	RecordType uint32 `json:"record_type"`
 }
 
 // Build implements Buildable.
@@ -33,6 +36,9 @@ func (v *MasterDnsClientConfig) Build() (proto.Message, error) {
 	if strings.TrimSpace(v.Key) == "" {
 		return nil, errors.New(`MasterDnsVPN settings: "key" is required`)
 	}
+	if v.RecordType != 0 && v.RecordType != 16 && v.RecordType != 64 && v.RecordType != 65 {
+		return nil, errors.New(`MasterDnsVPN settings: "record_type" must be 0/65 (HTTPS 1FT2), 64 (SVCB 1F) or 16 (TXT)`)
+	}
 	if v.Method > 5 {
 		return nil, errors.New(`MasterDnsVPN settings: "method" must be 0..5 (0=NONE, 1=XOR, 2=ChaCha20, 3=AES-128-GCM, 4=AES-192-GCM, 5=AES-256-GCM)`)
 	}
@@ -41,7 +47,8 @@ func (v *MasterDnsClientConfig) Build() (proto.Message, error) {
 		Key:       v.Key,
 		Method:    v.Method,
 		Resolvers: v.Resolvers,
-		Relay:     v.Relay,
+		Relay:      v.Relay,
+		RecordType: v.RecordType,
 	}
 	return config, nil
 }

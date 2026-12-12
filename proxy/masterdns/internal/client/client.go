@@ -29,8 +29,23 @@ import (
 )
 
 const (
-	EDnsSafeUDPSize = 4096
+	// TAPTAP-FORK: 1232 (was 4096) — same lesson as DNSTT fix18:
+	// large EDNS invites fragmented UDP responses that mobile
+	// carriers (XL) drop; download MTU is capped at 500 anyway.
+	EDnsSafeUDPSize = 1232
 )
+
+// TAPTAP-FORK: tunnel query record type (16=TXT upstream default,
+// 64=SVCB "1F", 65=HTTPS "1FT2"). XL filters TXT tunnel queries to
+// public resolvers while SVCB/HTTPS pass (proven by DNSTT 1FT2).
+func (c *Client) recordType() uint16 {
+	switch c.cfg.RecordType {
+	case Enums.DNS_RECORD_TYPE_SVCB, Enums.DNS_RECORD_TYPE_HTTPS:
+		return uint16(c.cfg.RecordType)
+	default:
+		return Enums.DNS_RECORD_TYPE_TXT
+	}
+}
 
 type Client struct {
 	cfg       config.ClientConfig

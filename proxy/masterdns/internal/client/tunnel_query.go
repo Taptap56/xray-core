@@ -11,7 +11,6 @@ package client
 
 import (
 	DnsParser "github.com/xtls/xray-core/proxy/masterdns/internal/dnsparser"
-	Enums "github.com/xtls/xray-core/proxy/masterdns/internal/enums"
 	VpnProto "github.com/xtls/xray-core/proxy/masterdns/internal/vpnproto"
 )
 
@@ -20,8 +19,8 @@ type preparedTunnelDomain struct {
 	qname      []byte
 }
 
-func buildTunnelTXTQuestionBytes(domain string, encoded []byte) ([]byte, error) {
-	return DnsParser.BuildTunnelTXTQuestionPacket(domain, encoded, Enums.DNS_RECORD_TYPE_TXT, EDnsSafeUDPSize)
+func (c *Client) buildTunnelTXTQuestionBytes(domain string, encoded []byte) ([]byte, error) {
+	return DnsParser.BuildTunnelTXTQuestionPacket(domain, encoded, c.recordType(), EDnsSafeUDPSize)
 }
 
 func prepareTunnelDomain(domain string) (preparedTunnelDomain, error) {
@@ -42,7 +41,7 @@ func (c *Client) buildTunnelTXTQueryRaw(domain string, options VpnProto.BuildOpt
 	if err != nil {
 		return nil, err
 	}
-	return buildTunnelTXTQuestionBytes(domain, encoded)
+	return c.buildTunnelTXTQuestionBytes(domain, encoded)
 }
 
 func (c *Client) buildEncodedAutoWithCompressionTrace(options VpnProto.BuildOptions) ([]byte, error) {
@@ -63,5 +62,5 @@ func (c *Client) buildTunnelTXTQuery(domain string, options VpnProto.BuildOption
 	if err != nil {
 		return nil, err
 	}
-	return buildTunnelTXTQuestionBytes(domain, encoded)
+	return c.buildTunnelTXTQuestionBytes(domain, encoded)
 }
