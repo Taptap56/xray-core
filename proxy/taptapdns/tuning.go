@@ -9,7 +9,7 @@ import (
 )
 
 // Per-entry TaptapDNS client tuning: the outbound's "tuning" string
-// is "key=value;key=value", e.g. "workers=256;fecparity=0;window=1024".
+// is "key=value;key=value", e.g. "workers=256;fecparity=0;window=512".
 // Empty means the engine defaults (see buildClientConfig). Values
 // are clamped to the ranges below; unknown keys and unparsable
 // values are ignored, so a typo — or a leftover MasterDnsVPN tuning
