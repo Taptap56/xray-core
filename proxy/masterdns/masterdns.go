@@ -162,7 +162,9 @@ func buildClientConfig(config *Config) (mdconfig.ClientConfig, error) {
 	cfg.AutoSaveRankedResolvers = false
 	cfg.SaveMTUServersToFile = false
 	cfg.InteractiveStatsEnabled = false
-	cfg.RuntimeStatsIntervalSeconds = 0
+	// fix26: 5s runtime stats (was 0/off) so download pull/ARQ
+	// behaviour is visible in the log during phone tests.
+	cfg.RuntimeStatsIntervalSeconds = 5
 	cfg.FDControlUnixSocket = "" // see package comment: app bypasses TUN
 	// Fast startup (fix23): the burst tests only rank resolvers and
 	// cost many DNS round trips before the session even starts;
@@ -199,6 +201,12 @@ func buildClientConfig(config *Config) (mdconfig.ClientConfig, error) {
 	cfg.PacketDuplicationCount = 1
 	cfg.SetupPacketDuplicationCount = 2
 	cfg.MaxDownloadMTU = 1200
+	// NACK timing (fix26): upstream defaults (0.1s initial /
+	// 1.0s repeat) leave a lost download packet unrequested for
+	// up to a second; 0.03/0.4 asks again much sooner. Per-entry
+	// overrides: tuning keys nackdelay/nackrep.
+	cfg.ARQDataNackInitialDelaySeconds = 0.03
+	cfg.ARQDataNackRepeatSeconds = 0.4
 	applyTuning(&cfg, config.Tuning)
 	// INFO so MTU/session progress is visible in the xray log
 	// (forwarded by logWriter; set loglevel=info to see it).

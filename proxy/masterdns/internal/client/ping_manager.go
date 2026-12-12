@@ -17,6 +17,18 @@ import (
 	Enums "github.com/xtls/xray-core/proxy/masterdns/internal/enums"
 )
 
+// TAPTAP-FORK (fix26): ping/pull burst tuning. Download is only
+// pulled by outgoing queries, so while real traffic is flowing
+// (< pingBurstWindow since the last non-ping/non-pong packet)
+// pings go out every pingBurstInterval instead of the aggressive
+// interval, keeping pull queries dense during a transfer. The
+// loop timer never waits less than pingTickFloor.
+const (
+	pingBurstWindow   = 500 * time.Millisecond
+	pingBurstInterval = 30 * time.Millisecond
+	pingTickFloor     = 10 * time.Millisecond
+)
+
 type PingManager struct {
 	client                *Client
 	lastPingSentAt        atomic.Int64
@@ -92,8 +104,9 @@ func (p *PingManager) NotifyPacket(packetType uint8, isInbound bool) {
 }
 
 func (p *PingManager) wake(now int64) {
-	// Throttle wakeups to at most once per 100ms to reduce CPU overhead in high traffic
-	if now-p.lastWokeAt.Load() < int64(100*time.Millisecond) {
+	// TAPTAP-FORK (fix26): throttle wakeups to at most once per
+	// 20ms (was 100ms) so a burst starts pulling sooner.
+	if now-p.lastWokeAt.Load() < int64(20*time.Millisecond) {
 		return
 	}
 	p.lastWokeAt.Store(now)
@@ -106,6 +119,16 @@ func (p *PingManager) wake(now int64) {
 func (p *PingManager) nextInterval(nowNano int64) time.Duration {
 	lastNonPingSent := p.lastNonPingSentAt.Load()
 	lastNonPongRecv := p.lastNonPongReceivedAt.Load()
+
+	// TAPTAP-FORK (fix26): burst pull — recent real traffic means
+	// download data is likely queued server-side; ping at the
+	// burst interval (never slower than the aggressive interval).
+	if nowNano-lastNonPingSent < int64(pingBurstWindow) || nowNano-lastNonPongRecv < int64(pingBurstWindow) {
+		if aggressive := p.client.cfg.PingAggressiveInterval(); aggressive < pingBurstInterval {
+			return aggressive
+		}
+		return pingBurstInterval
+	}
 
 	// Use fast int64 comparisons for intervals
 	warmThresholdNano := int64(p.client.cfg.PingWarmThreshold())
@@ -163,6 +186,11 @@ func (p *PingManager) pingLoop() {
 					p.client.streamsMu.RUnlock()
 
 					if s0 != nil {
+						// TAPTAP-FORK (fix26): stamp the ping as sent
+						// when it is queued, not when dispatch later
+						// notifies us, so the next interval is
+						// measured from queue time.
+						p.lastPingSentAt.Store(time.Now().UnixNano())
 						s0.PushTXPacket(
 							Enums.DefaultPacketPriority(Enums.PACKET_PING),
 							Enums.PACKET_PING,
@@ -178,12 +206,16 @@ func (p *PingManager) pingLoop() {
 			}
 		}
 
-		checkInterval := interval / 2
-		if checkInterval < 100*time.Millisecond {
-			checkInterval = 100 * time.Millisecond
+		// TAPTAP-FORK (fix26): wake exactly when the next ping is
+		// due (interval since the last ping was queued), floored
+		// at pingTickFloor and capped at 1s, instead of polling at
+		// interval/2 with a 100ms floor.
+		wait := interval - time.Duration(time.Now().UnixNano()-p.lastPingSentAt.Load())
+		if wait < pingTickFloor {
+			wait = pingTickFloor
 		}
-		if checkInterval > 1*time.Second {
-			checkInterval = 1 * time.Second
+		if wait > 1*time.Second {
+			wait = 1 * time.Second
 		}
 
 		if !timer.Stop() {
@@ -192,7 +224,7 @@ func (p *PingManager) pingLoop() {
 			default:
 			}
 		}
-		timer.Reset(checkInterval)
+		timer.Reset(wait)
 	}
 }
 

@@ -1116,8 +1116,14 @@ func (b *Balancer) SelectTargets(packetType uint8, streamID uint16, requiredCoun
 		return nil, ErrNoValidConnections
 	}
 
-	// 2. Base case: Single target or non-stream packet is ALWAYS dynamic via balancer
-	if requiredCount == 1 || streamID == 0 || !isBalancerStreamDataLike(packetType) {
+	// 2. Base case: non-stream packet is ALWAYS dynamic via balancer.
+	// TAPTAP-FORK (fix26): a single-target stream pull packet
+	// (data/resend/ACK/NACK) is sticky instead of dynamic, so
+	// ACK/NACK pulls keep hitting the stream's preferred resolver
+	// (the one whose answers carry this stream's download) rather
+	// than scattering across resolvers. Multi-target selection
+	// keeps the old data-like gate.
+	if streamID == 0 || (requiredCount == 1 && !isStickyPullPacket(packetType)) || (requiredCount > 1 && !isBalancerStreamDataLike(packetType)) {
 		selected := b.getUniqueConnectionsLocked(active, requiredCount)
 		if len(selected) == 0 {
 			return nil, ErrNoValidConnections
@@ -1187,6 +1193,15 @@ func (b *Balancer) ensureStreamRouteLocked(streamID uint16) *balancerStreamRoute
 
 func isBalancerStreamDataLike(packetType uint8) bool {
 	return packetType == Enums.PACKET_STREAM_DATA || packetType == Enums.PACKET_STREAM_RESEND
+}
+
+// TAPTAP-FORK (fix26): packets whose outgoing query pulls download
+// data for one stream and therefore belong on that stream's
+// preferred resolver even when only one target is selected.
+func isStickyPullPacket(packetType uint8) bool {
+	return isBalancerStreamDataLike(packetType) ||
+		packetType == Enums.PACKET_STREAM_DATA_ACK ||
+		packetType == Enums.PACKET_STREAM_DATA_NACK
 }
 
 func (b *Balancer) selectPreferredConnectionForStreamLocked(active []Connection, packetType uint8, state *balancerStreamRouteState) (Connection, bool) {

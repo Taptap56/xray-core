@@ -29,6 +29,8 @@ import (
 //	workers    2-8       RX_TX_Workers
 //	ping       0.05-1.0  PingAggressiveIntervalSeconds (decimal ok)
 //	nackgap    0-64      ARQDataNackMaxGap
+//	nackdelay  0.01-1.0  ARQDataNackInitialDelaySeconds (decimal ok)
+//	nackrep    0.05-2.0  ARQDataNackRepeatSeconds (decimal ok)
 //	rto        0.1-2.0   ARQInitialRTOSeconds (decimal ok)
 //	strategy   0-9       ResolverBalancingStrategy
 //	microburst 0/1       MicroBurstTestEnabled
@@ -62,6 +64,10 @@ func applyTuning(cfg *mdconfig.ClientConfig, tuning string) {
 			setClampedFloat(&cfg.PingAggressiveIntervalSeconds, value, 0.05, 1.0)
 		case "nackgap":
 			setClampedInt(&cfg.ARQDataNackMaxGap, value, 0, 64)
+		case "nackdelay":
+			setClampedFloat(&cfg.ARQDataNackInitialDelaySeconds, value, 0.01, 1.0)
+		case "nackrep":
+			setClampedFloat(&cfg.ARQDataNackRepeatSeconds, value, 0.05, 2.0)
 		case "rto":
 			setClampedFloat(&cfg.ARQInitialRTOSeconds, value, 0.1, 2.0)
 		case "strategy":
@@ -126,7 +132,7 @@ func tuningSummary(cfg mdconfig.ClientConfig) string {
 		microburst = 1
 	}
 	return fmt.Sprintf(
-		"batch=%d dup=%d setupdup=%d maxdown=%d mindown=%d maxup=%d workers=%d ping=%g nackgap=%d rto=%g strategy=%d microburst=%d record=%d",
+		"batch=%d dup=%d setupdup=%d maxdown=%d mindown=%d maxup=%d workers=%d ping=%g nackgap=%d nackdelay=%g nackrep=%g rto=%g strategy=%d microburst=%d record=%d",
 		cfg.MaxPacketsPerBatch,
 		cfg.PacketDuplicationCount,
 		cfg.SetupPacketDuplicationCount,
@@ -136,6 +142,8 @@ func tuningSummary(cfg mdconfig.ClientConfig) string {
 		cfg.RX_TX_Workers,
 		cfg.PingAggressiveIntervalSeconds,
 		cfg.ARQDataNackMaxGap,
+		cfg.ARQDataNackInitialDelaySeconds,
+		cfg.ARQDataNackRepeatSeconds,
 		cfg.ARQInitialRTOSeconds,
 		cfg.ResolverBalancingStrategy,
 		microburst,

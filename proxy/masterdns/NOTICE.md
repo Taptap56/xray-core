@@ -52,6 +52,25 @@ verbatim into `test_helpers_test.go`).
    of stdout (invisible inside an Android app); colours are disabled
    when a writer is set. Log content/format unchanged.
 
+5. `internal/dnsparser/transport.go` (fix24, extended fix26):
+   SVCB/HTTPS (1F/1FT2) transport — tunnel payload in SvcParam
+   key `0xff00`. Since fix26 the whole raw frame rides in one RR
+   / one SvcParam with no 255-byte TXT chunking (base64 whole
+   when base-encoded); old multi-RR chunked answers still
+   assemble, and TXT answers keep the upstream chunking. The
+   identical change (modulo import path) is in the server tree
+   `~/workspace/build/masterdnsvpn-1ft2`.
+6. `internal/client/ping_manager.go` (fix26): ping/pull burst —
+   while non-ping/non-pong traffic is <500ms old, pings go out
+   every 30ms (never slower than the aggressive interval);
+   `lastPingSentAt` is stamped when the ping is queued, the loop
+   timer wakes when the next ping is due (10ms floor, 1s cap),
+   and wake throttling is 20ms (was 100ms).
+7. `internal/client/balancer.go` (fix26): single-target stream
+   pull packets (data/resend/ACK/NACK) select the stream's
+   sticky preferred resolver instead of dynamic balancing;
+   multi-target selection keeps the upstream data-like gate.
+
 Everything else — `proxy/masterdns/masterdns.go`, `udp.go`,
 `cmd/udprelay/` (server-side UDP-over-TCP relay, original fork code),
 `config.proto`, `infra/conf/masterdns.go` — is original xray-core

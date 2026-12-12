@@ -279,19 +279,23 @@ func BuildVPNResponsePacket(questionPacket []byte, answerName string, packet Vpn
 	if baseEncode {
 		maxChunk = maxTXTEncodedChunk
 	}
-	// TAPTAP-FORK: SVCB/HTTPS (1F/1FT2) transport — answer with the
-	// same chunk payloads carried in SvcParam key 0xff00, SvcPriority
-	// 1, TargetName "." (same encoding as our DNSTT fork).
+	// TAPTAP-FORK: SVCB/HTTPS (1F/1FT2) transport — payload carried
+	// in SvcParam key 0xff00, SvcPriority 1, TargetName "." (same
+	// encoding as our DNSTT fork).
+	// TAPTAP-FORK (fix26): one RR, one SvcParam. The 255-byte
+	// chunking below is a TXT character-string limit; a SvcParam
+	// value is 16-bit length-prefixed, so the whole raw frame
+	// (base64-encoded whole when baseEncode) rides in a single
+	// answer with no chunk prefix. Old clients already read this
+	// via assembleVPNResponse's single-answer path, and this
+	// client still assembles old multi-RR chunked answers, so
+	// both directions stay compatible. TXT is unchanged.
 	if qType, ok := questionType(questionPacket); ok && (qType == Enums.DNS_RECORD_TYPE_SVCB || qType == Enums.DNS_RECORD_TYPE_HTTPS) {
-		chunks, err := buildRawAnswerChunks(rawFrame, baseEncode)
-		if err != nil {
-			return nil, err
+		value := rawFrame
+		if baseEncode {
+			value = baseCodec.EncodeRawBase64(rawFrame)
 		}
-		rdata := make([][]byte, 0, len(chunks))
-		for _, chunk := range chunks {
-			rdata = append(rdata, buildSVCBAnswerRData(chunk))
-		}
-		return buildAnswerResponsePacket(questionPacket, answerName, qType, rdata)
+		return buildAnswerResponsePacket(questionPacket, answerName, qType, [][]byte{buildSVCBAnswerRData(value)})
 	}
 	if len(rawFrame) <= maxChunk {
 		return buildSingleTXTResponsePacket(questionPacket, answerName, buildTXTAnswerChunk(rawFrame, baseEncode))
