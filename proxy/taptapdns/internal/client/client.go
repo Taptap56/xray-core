@@ -296,12 +296,14 @@ func (r *resolverState) fail() {
 	}
 }
 
-// aimdOK grows the inflight limit slowly (about +1 per 32 successes).
+// aimdOK grows the inflight limit (about +1 per 4 successes;
+// fix32 live VPS: +1/8 could not offset even once-per-RTT cuts
+// under continuous resolver rcode shedding, limits floored).
 func (r *resolverState) aimdOK() {
 	r.errors.Store(0)
 	r.downTill.Store(0)
 	r.lastOk.Store(time.Now().UnixNano())
-	if r.successes.Add(1)%8 == 0 {
+	if r.successes.Add(1)%4 == 0 {
 		for {
 			lim := r.limit.Load()
 			if lim >= resolverLimitMax {
@@ -344,9 +346,12 @@ func (r *resolverState) aimdFail(hard bool) {
 	}
 	for {
 		lim := r.limit.Load()
-		next := max(16, lim*7/8)
+		// Gentle cuts (fix32): halving once per RTT still
+		// collapsed limits to the floor within a second under
+		// continuous rcode shedding on the live VPS path.
+		next := max(16, lim*15/16)
 		if hard {
-			next = max(resolverLimitMin, lim/2)
+			next = max(resolverLimitMin, lim*7/8)
 		}
 		if next == lim || r.limit.CompareAndSwap(lim, next) {
 			break
@@ -1441,6 +1446,14 @@ func (s *Session) recvLoop(gen *generation, sock net.PacketConn) {
 				srcResolver.inflight.Add(-1)
 				srcResolver.aimdFail(true)
 			}
+			// fix32 P2: an rcode-shed query also returns its
+			// poll token; AIMD, not token death, paces us.
+			if gen.tokens != nil && gen.active(2*time.Second) {
+				select {
+				case gen.tokens <- struct{}{}:
+				default:
+				}
+			}
 			continue
 		}
 		plain, err := s.codec.Decrypt(ciphertext)
@@ -1580,7 +1593,12 @@ func (s *Session) deliverResponse(gen *generation, resp wire.Frame) {
 		// extinguished the population to 0.13 Mbps on XL).
 		// Population stays bounded by Workers/AIMD/burst.
 		s.stats.pongs.Add(1)
-		if gen.tokens != nil {
+		// Only while data is flowing: an unconditional pong
+		// token keeps ~100+ polls cycling at long-poll rate
+		// forever (live VPS: 500 qps idle flood, resolver
+		// shedding). Idle population must die to the 2 parked
+		// long-polls; the stall breaker reseeds on activity.
+		if gen.tokens != nil && gen.active(2*time.Second) {
 			select {
 			case gen.tokens <- struct{}{}:
 			default:
