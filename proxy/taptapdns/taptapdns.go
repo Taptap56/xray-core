@@ -123,9 +123,9 @@ func buildClientConfig(config *Config) (tdclient.Config, error) {
 		}
 	}
 	if len(resolvers) == 0 {
-		// Engine default quartet (hello races them, winner is the
-		// sticky primary); a single resolver makes startup hostage
-		// to one anycast path.
+		// Engine default quartet (hello races them; queries then
+		// balance across all healthy resolvers, fix31); a single
+		// resolver makes startup hostage to one anycast path.
 		resolvers = []string{"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"}
 	}
 	for _, r := range resolvers {
@@ -158,18 +158,29 @@ func buildClientConfig(config *Config) (tdclient.Config, error) {
 		Method:            int(config.Method),
 		MethodSet:         true,
 		Resolvers:         resolvers,
-		ResolverMode:      tdclient.ResolverSticky,
+		ResolverMode:      tdclient.ResolverBalanced,
+		ResolverModeSet:   true,
 		RecordType:        recordType,
-		Workers:           256,
+		Workers:           1024,
+		Async:             true,
+		AsyncSet:          true,
+		Sockets:           4,
+		PollMult:          3,
+		Burst:             256,
+		Dup:               1,
+		EDNSSize:          1232,
 		FECData:           10,
 		FECParity:         0,
 		FECSet:            true,
 		DownMTU:           905,
-		Window:            512,
+		Window:            1024,
 		KCPInterval:       10,
 		KCPResend:         2,
 		KCPResendSet:      true,
-		ReorderHoldMs:     10,
+		KCPNoDelay:        1,
+		KCPNoDelaySet:     true,
+		ReorderHoldMs:     2,
+		ReorderHoldSet:    true,
 		ReorderMaxPending: 4096,
 		BlockQUIC:         true,
 		BlockQUICSet:      true,

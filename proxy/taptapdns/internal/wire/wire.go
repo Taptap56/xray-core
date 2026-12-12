@@ -73,7 +73,7 @@ func ValidPlaintext(data []byte) bool {
 	}
 	switch {
 	case f.Flags&FlagHello != 0:
-		return len(f.Payload) == HelloSize
+		return len(f.Payload) == HelloSize || len(f.Payload) == HelloSizeV2
 	case f.Flags&FlagData != 0:
 		_, err := UnpackBundle(f.Payload)
 		return err == nil && len(f.Payload) > 0
@@ -88,71 +88,117 @@ func ValidPlaintext(data []byte) bool {
 // proposals; the server answers with the authoritative values in
 // HelloAck (KCP FEC must match on both ends, and the server owns the
 // download packet size).
+//
+// fix31 hello v2 appends Window (KCP window proposal, packets — the
+// fix30 client tuning could not move the server's 512), Workers16
+// (the old 1-byte field capped at 255) and EDNS. Parsers accept both
+// sizes; a v2 client falls back to a v1 hello if a pre-fix31 server
+// never answers.
 type Hello struct {
-	Nonce   uint32 // distinguishes a restarted client reusing a session id
-	DownMTU uint16 // requested max KCP packet size, server -> client
-	FECData byte
-	FECPar  byte
-	Workers byte
-	Record  uint16
+	Nonce     uint32 // distinguishes a restarted client reusing a session id
+	DownMTU   uint16 // requested max KCP packet size, server -> client
+	FECData   byte
+	FECPar    byte
+	Workers   byte // legacy cap-255 copy of Workers16
+	Record    uint16
+	Window    uint16 // v2: KCP window proposal (0 = legacy/default)
+	Workers16 uint16 // v2: parallel query cap, uncapped by the byte
+	EDNS      uint16 // v2: advertised EDNS UDP size
 }
 
 const HelloSize = 4 + 2 + 1 + 1 + 1 + 2
+const HelloSizeV2 = HelloSize + 2 + 2 + 2
 
 func (h Hello) Marshal() []byte {
-	out := make([]byte, HelloSize)
+	size := HelloSize
+	if h.Window > 0 || h.Workers16 > 255 || h.EDNS > 0 {
+		size = HelloSizeV2
+	}
+	out := make([]byte, size)
 	binary.BigEndian.PutUint32(out[0:4], h.Nonce)
 	binary.BigEndian.PutUint16(out[4:6], h.DownMTU)
 	out[6] = h.FECData
 	out[7] = h.FECPar
 	out[8] = h.Workers
 	binary.BigEndian.PutUint16(out[9:11], h.Record)
+	if size == HelloSizeV2 {
+		binary.BigEndian.PutUint16(out[11:13], h.Window)
+		binary.BigEndian.PutUint16(out[13:15], h.Workers16)
+		binary.BigEndian.PutUint16(out[15:17], h.EDNS)
+	}
 	return out
 }
 
 func ParseHello(data []byte) (Hello, error) {
-	if len(data) != HelloSize {
+	if len(data) != HelloSize && len(data) != HelloSizeV2 {
 		return Hello{}, ErrBadFrame
 	}
-	return Hello{
+	h := Hello{
 		Nonce:   binary.BigEndian.Uint32(data[0:4]),
 		DownMTU: binary.BigEndian.Uint16(data[4:6]),
 		FECData: data[6],
 		FECPar:  data[7],
 		Workers: data[8],
 		Record:  binary.BigEndian.Uint16(data[9:11]),
-	}, nil
+	}
+	h.Workers16 = uint16(h.Workers)
+	if len(data) == HelloSizeV2 {
+		h.Window = binary.BigEndian.Uint16(data[11:13])
+		if w := binary.BigEndian.Uint16(data[13:15]); w > 0 {
+			h.Workers16 = w
+		}
+		h.EDNS = binary.BigEndian.Uint16(data[15:17])
+	}
+	return h, nil
 }
 
-// HelloAck is the server session-setup answer.
+// HelloAck is the server session-setup answer. fix31 appends the
+// authoritative KCP Window (negotiated from the hello proposal,
+// capped by the server) and MaxHeld; parsers accept both sizes.
 type HelloAck struct {
 	Nonce   uint32
 	DownMTU uint16 // authoritative max KCP packet size, server -> client
 	FECData byte   // authoritative FEC (client must adopt)
 	FECPar  byte
+	Window  uint16 // v2: authoritative KCP window, packets
+	MaxHeld uint16 // v2: server held-query cap per session
 }
 
 const HelloAckSize = 4 + 2 + 1 + 1
+const HelloAckSizeV2 = HelloAckSize + 2 + 2
 
 func (h HelloAck) Marshal() []byte {
-	out := make([]byte, HelloAckSize)
+	size := HelloAckSize
+	if h.Window > 0 || h.MaxHeld > 0 {
+		size = HelloAckSizeV2
+	}
+	out := make([]byte, size)
 	binary.BigEndian.PutUint32(out[0:4], h.Nonce)
 	binary.BigEndian.PutUint16(out[4:6], h.DownMTU)
 	out[6] = h.FECData
 	out[7] = h.FECPar
+	if size == HelloAckSizeV2 {
+		binary.BigEndian.PutUint16(out[8:10], h.Window)
+		binary.BigEndian.PutUint16(out[10:12], h.MaxHeld)
+	}
 	return out
 }
 
 func ParseHelloAck(data []byte) (HelloAck, error) {
-	if len(data) != HelloAckSize {
+	if len(data) != HelloAckSize && len(data) != HelloAckSizeV2 {
 		return HelloAck{}, ErrBadFrame
 	}
-	return HelloAck{
+	ack := HelloAck{
 		Nonce:   binary.BigEndian.Uint32(data[0:4]),
 		DownMTU: binary.BigEndian.Uint16(data[4:6]),
 		FECData: data[6],
 		FECPar:  data[7],
-	}, nil
+	}
+	if len(data) == HelloAckSizeV2 {
+		ack.Window = binary.BigEndian.Uint16(data[8:10])
+		ack.MaxHeld = binary.BigEndian.Uint16(data[10:12])
+	}
+	return ack, nil
 }
 
 // PackBundle packs as many packets as fit in budget bytes.
