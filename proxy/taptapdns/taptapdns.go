@@ -158,11 +158,11 @@ func buildClientConfig(config *Config) (tdclient.Config, error) {
 		Method:            int(config.Method),
 		MethodSet:         true,
 		Resolvers:         resolvers,
-		ResolverMode:      tdclient.ResolverBalanced,
+		ResolverMode:      tdclient.ResolverSticky, // fix33: fix30 basis
 		ResolverModeSet:   true,
 		RecordType:        recordType,
-		Workers:           1024,
-		Async:             true,
+		Workers:           256,
+		Async:             false, // fix33: token-clock opt-in via tuning async=1
 		AsyncSet:          true,
 		Sockets:           4,
 		PollMult:          3,
@@ -179,7 +179,7 @@ func buildClientConfig(config *Config) (tdclient.Config, error) {
 		KCPResendSet:      true,
 		KCPNoDelay:        1,
 		KCPNoDelaySet:     true,
-		ReorderHoldMs:     5,
+		ReorderHoldMs:     10,
 		ReorderHoldSet:    true,
 		ReorderMaxPending: 4096,
 		BlockQUIC:         true,

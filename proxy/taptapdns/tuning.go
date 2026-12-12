@@ -21,8 +21,8 @@ import (
 //
 // Keys (range -> client config field):
 //
-//	workers    1-4096   Workers (async: max queries in flight,
-//	                    default 1024; legacy: parallel query workers)
+//	workers    1-4096   Workers (parallel synchronous query
+//	                    workers, default 256; async: max in flight)
 //	fecdata    1-128    FECData (proposal; server decides)
 //	fecparity  0-64     FECParity (0 = no FEC)
 //	window     16-8192  Window (KCP window proposal, negotiated in
@@ -33,15 +33,15 @@ import (
 //	downmtu    100-1400 DownMTU (requested; server caps honestly)
 //	upmtu      50-500   UpMTU (cap only; larger than the query-name
 //	                    budget is ignored by the engine)
-//	hold       0-200    ReorderHoldMs (resequencer gap, ms; default 5, 0 = dedup only)
+//	hold       0-200    ReorderHoldMs (resequencer gap, ms; default 10, 0 = dedup only)
 //	pending    16-65536 ReorderMaxPending (resequencer cap, default 4096)
 //	polls      0-4096   MaxPolls (inflight polls, 0 = workers)
-//	balanced   0/1      ResolverMode (0 sticky, 1 balanced, default 1)
+//	balanced   0/1      ResolverMode (0 sticky, 1 balanced, default 0)
 //	blockquic  0/1      BlockQUIC (drop UDP/443, default 1)
-//	async      0/1      Async pipeline (default 1; 0 = fix30 workers)
-//	sockets    1-16     Sockets (async UDP sockets, default 4)
-//	pollmult   1-8      PollMult (poll tokens per data response, default 3)
-//	burst      16-4096  Burst (poll-token bucket cap, default 256)
+//	async      0/1      Async token-clock pipeline (default 0 = fix30 workers; 1 = fix31 experiment)
+//	sockets    1-16     Sockets (async-only UDP sockets, default 4)
+//	pollmult   1-8      PollMult (async-only poll tokens per data response, default 3)
+//	burst      16-4096  Burst (async-only poll-token bucket cap, default 256)
 //	dupq       1-3      Dup (send each query to N resolvers, default 1)
 //	edns       512-4096 EDNSSize (advertised EDNS UDP size, default 1232)
 func applyTuning(cfg *tdclient.Config, tuning string) {

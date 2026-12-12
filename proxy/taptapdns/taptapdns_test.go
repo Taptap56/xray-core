@@ -62,18 +62,20 @@ func TestBuildClientConfigDefaults(t *testing.T) {
 			t.Fatalf("default resolver %d = %q, want %q", i, cfg.Resolvers[i], want)
 		}
 	}
-	if cfg.Workers != 1024 || cfg.FECData != 10 || cfg.FECParity != 0 || !cfg.FECSet ||
+	// fix33: fix30 basis — sync workers 256, sticky, async off,
+	// hold 10, window 512, FEC off.
+	if cfg.Workers != 256 || cfg.FECData != 10 || cfg.FECParity != 0 || !cfg.FECSet ||
 		cfg.Window != 512 || cfg.KCPInterval != 10 || cfg.KCPResend != 2 ||
-		cfg.DownMTU != 905 || cfg.ReorderHoldMs != 5 || cfg.ReorderMaxPending != 4096 ||
-		cfg.ResolverMode != tdclient.ResolverBalanced || !cfg.BlockQUIC ||
-		!cfg.Async || cfg.Sockets != 4 || cfg.PollMult != 3 || cfg.Burst != 256 ||
+		cfg.DownMTU != 905 || cfg.ReorderHoldMs != 10 || cfg.ReorderMaxPending != 4096 ||
+		cfg.ResolverMode != tdclient.ResolverSticky || !cfg.BlockQUIC ||
+		cfg.Async || cfg.Sockets != 4 || cfg.PollMult != 3 || cfg.Burst != 256 ||
 		cfg.Dup != 1 || cfg.EDNSSize != 1232 {
 		t.Fatalf("unexpected engine defaults: %s", tuningSummary(cfg))
 	}
 	if cfg.Protect != nil {
 		t.Fatal("Protect must stay nil (app bypasses TUN)")
 	}
-	if !strings.Contains(tuningSummary(cfg), "workers=1024 fec=10:0") {
+	if !strings.Contains(tuningSummary(cfg), "workers=256 fec=10:0") {
 		t.Fatalf("summary = %q", tuningSummary(cfg))
 	}
 
@@ -150,7 +152,7 @@ func TestTuningOldMasterDnsString(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Workers != 1024 || cfg.FECData != 10 || cfg.FECParity != 0 ||
+	if cfg.Workers != 256 || cfg.FECData != 10 || cfg.FECParity != 0 ||
 		cfg.Window != 512 || cfg.DownMTU != 905 || !cfg.BlockQUIC {
 		t.Fatalf("old tuning leaked into config: %s", tuningSummary(cfg))
 	}

@@ -62,20 +62,20 @@ type Config struct {
 	Resolvers    []string // default 1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4
 	ResolverMode ResolverMode
 	// ResolverModeSet distinguishes sticky (0) from unset; unset
-	// defaults to balanced (fix31: dedup makes cross-resolver
-	// reorder safe, and one resolver caps aggregate qps).
+	// defaults to sticky (fix33: back to the fix30 client that
+	// proved out on XL; balanced stays a tuning opt-in).
 	ResolverModeSet bool
 	RecordType      uint16 // dnsx.TypeHTTPS (1FT2, default), TypeSVCB (1F), TypeTXT
 
-	Workers int // async: max queries in flight / poll target (default 1024; sim: 256 starves pull, cycle >> RTT); legacy: parallel query workers
+	Workers int // parallel synchronous query workers (default 256, fix30); async opt-in: max queries in flight / poll target
 
-	// Async pipeline (fix31, default on): a few UDP sockets, a
-	// fire-and-forget sendLoop and separate recvLoops. Query
-	// generation is token-clocked like DNSTT: each data response
-	// enqueues PollMult poll tokens (burst-capped), ACK/data
-	// queries are sent immediately on top, and a lost query locks
-	// nothing. Async=false keeps the fix30 synchronous worker
-	// pool as a fallback (tuning async=0).
+	// Async pipeline (fix31 token-clock, opt-in only since
+	// fix33): a few UDP sockets, a fire-and-forget sendLoop and
+	// separate recvLoops. On XL the token population ramped too
+	// slowly and plateaued ~700 qps (fix32 HP down 1.94 Mbps),
+	// while the fix30 synchronous worker pool below proved
+	// 5.58 Mbps + smooth YouTube, so async defaults OFF
+	// (tuning async=1 re-enables the experiment).
 	Async    bool
 	AsyncSet bool
 	Sockets  int // UDP sockets for the async pipeline (default 4)
@@ -96,7 +96,7 @@ type Config struct {
 	UpMTU   int // max KCP packet bytes client->server; 0 = fit query name
 	DownMTU int // requested max KCP packet bytes server->client; 0 = 905
 
-	Window            int // KCP window proposal, packets (default 512, fix32 Q3: above BDP at XL RTT; negotiated, server caps)
+	Window            int // KCP window proposal, packets (default 512, fix30; negotiated, server caps)
 	KCPNoDelay        int
 	KCPNoDelaySet     bool
 	KCPInterval       int // KCP update interval ms (default 10)
@@ -104,7 +104,7 @@ type Config struct {
 	KCPResendSet      bool
 	ACKNoDelay        bool // default true
 	ACKNoDelaySet     bool
-	ReorderHoldMs     int // response resequencer gap hold (default 0 = dedup only, fix31)
+	ReorderHoldMs     int // response resequencer gap hold (default 10, fix30; 0 = dedup only)
 	ReorderHoldSet    bool
 	ReorderMaxPending int           // resequencer pending cap before gap skip (default 4096)
 	MaxPolls          int           // max inflight poll queries (0 = Workers; legacy default Workers/2)
@@ -145,13 +145,13 @@ func (c *Config) applyDefaults() error {
 		c.RecordType = dnsx.TypeHTTPS
 	}
 	if c.Workers <= 0 {
-		c.Workers = 1024
+		c.Workers = 256
 	}
 	if !c.ResolverModeSet {
-		c.ResolverMode = ResolverBalanced
+		c.ResolverMode = ResolverSticky
 	}
 	if !c.AsyncSet {
-		c.Async = true
+		c.Async = false
 	}
 	if c.Sockets <= 0 {
 		c.Sockets = 4
@@ -187,10 +187,7 @@ func (c *Config) applyDefaults() error {
 		c.ACKNoDelay = true
 	}
 	if !c.ReorderHoldSet && c.ReorderHoldMs == 0 {
-		// fix31 live retest: hold2 let resolver reorder spread
-		// through as KCP dup-ACK/fast-retransmit waste; hold5
-		// was best in sim (1220/97/836) and calmer live.
-		c.ReorderHoldMs = 5
+		c.ReorderHoldMs = 10
 	}
 	if c.ReorderHoldMs < 0 {
 		c.ReorderHoldMs = 0
