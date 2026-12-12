@@ -9,7 +9,7 @@ import (
 )
 
 // Per-entry TaptapDNS client tuning: the outbound's "tuning" string
-// is "key=value;key=value", e.g. "workers=256;fecparity=0;window=1024".
+// is "key=value;key=value", e.g. "workers=256;fecparity=0;window=512".
 // Empty means the engine defaults (see buildClientConfig). Values
 // are clamped to the ranges below; unknown keys and unparsable
 // values are ignored, so a typo — or a leftover MasterDnsVPN tuning
@@ -26,7 +26,7 @@ import (
 //	fecdata    1-128    FECData (proposal; server decides)
 //	fecparity  0-64     FECParity (0 = no FEC)
 //	window     16-8192  Window (KCP window proposal, negotiated in
-//	                    hello; server caps, default 1024)
+//	                    hello; server caps, default 512)
 //	interval   1-100    KCPInterval (ms)
 //	resend     0-10     KCPResend (0 disables fast retransmit)
 //	nodelay    0/1      KCPNoDelay (default 1)

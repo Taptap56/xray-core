@@ -67,7 +67,7 @@ type Config struct {
 	ResolverModeSet bool
 	RecordType      uint16 // dnsx.TypeHTTPS (1FT2, default), TypeSVCB (1F), TypeTXT
 
-	Workers int // async: max queries in flight (default 1024); legacy: parallel query workers
+	Workers int // async: max queries in flight / poll target (default 1024; sim: 256 starves pull, cycle >> RTT); legacy: parallel query workers
 
 	// Async pipeline (fix31, default on): a few UDP sockets, a
 	// fire-and-forget sendLoop and separate recvLoops. Query
@@ -96,7 +96,7 @@ type Config struct {
 	UpMTU   int // max KCP packet bytes client->server; 0 = fit query name
 	DownMTU int // requested max KCP packet bytes server->client; 0 = 905
 
-	Window            int // KCP window proposal, packets (default 1024 = DNSTT 4096/4 sessions; negotiated, server caps)
+	Window            int // KCP window proposal, packets (default 512, fix32 Q3: above BDP at XL RTT; negotiated, server caps)
 	KCPNoDelay        int
 	KCPNoDelaySet     bool
 	KCPInterval       int // KCP update interval ms (default 10)
@@ -172,7 +172,7 @@ func (c *Config) applyDefaults() error {
 		c.DownMTU = 905
 	}
 	if c.Window <= 0 {
-		c.Window = 1024
+		c.Window = 512
 	}
 	if !c.KCPNoDelaySet {
 		c.KCPNoDelay = 1
@@ -259,6 +259,8 @@ type resolverState struct {
 	inflight  atomic.Int32
 	limit     atomic.Int32
 	successes atomic.Uint64
+	lastCut   atomic.Int64 // unix nano of last AIMD cut (fix32 P4)
+	lastOk    atomic.Int64 // unix nano of last success (EMA probe)
 }
 
 const (
@@ -273,6 +275,8 @@ func (r *resolverState) healthy() bool {
 
 func (r *resolverState) ok(rtt time.Duration) {
 	r.errors.Store(0)
+	r.downTill.Store(0)
+	r.lastOk.Store(time.Now().UnixNano())
 	for {
 		old := r.rttEMA.Load()
 		next := int64(rtt)
@@ -295,6 +299,8 @@ func (r *resolverState) fail() {
 // aimdOK grows the inflight limit slowly (about +1 per 32 successes).
 func (r *resolverState) aimdOK() {
 	r.errors.Store(0)
+	r.downTill.Store(0)
+	r.lastOk.Store(time.Now().UnixNano())
 	if r.successes.Add(1)%8 == 0 {
 		for {
 			lim := r.limit.Load()
@@ -315,6 +321,27 @@ func (r *resolverState) aimdOK() {
 // failing (blackhole) is parked so balanced mode stops feeding
 // it, then probed again after the park expires.
 func (r *resolverState) aimdFail(hard bool) {
+	// fix32 P4: at most one cut (and one error count) per RTT.
+	// A burst loss expiring 20 queries at once used to cut the
+	// limit to ~7% and park the resolver; recovery (+1/8
+	// successes) could not keep up, so resolvers parked in turn.
+	interval := r.rttEMA.Load()
+	if interval < int64(50*time.Millisecond) {
+		interval = int64(120 * time.Millisecond)
+	}
+	if interval > int64(time.Second) {
+		interval = int64(time.Second)
+	}
+	now := time.Now().UnixNano()
+	for {
+		last := r.lastCut.Load()
+		if now-last < interval {
+			return
+		}
+		if r.lastCut.CompareAndSwap(last, now) {
+			break
+		}
+	}
 	for {
 		lim := r.limit.Load()
 		next := max(16, lim*7/8)
@@ -377,6 +404,7 @@ type generation struct {
 	outHead int
 
 	lastResponse atomic.Int64 // unix nano, async stall detection
+	creditGauge  atomic.Int32 // sendLoop poll credit, for stats log
 
 	pconn   *packetConn
 	kcp     *kcp.UDPSession
@@ -479,6 +507,10 @@ func (s *Session) install(gen *generation) {
 			gen.wg.Add(1)
 			go s.worker(gen, dataJobs, pollJobs)
 		}
+	}
+	if s.cfg.Logger != nil {
+		gen.wg.Add(1)
+		go s.statsLoop(gen)
 	}
 	s.logf("taptapdns: session %d up via %s record=%s method=%s upMTU=%d downMTU=%d fec=%d:%d workers=%d window=%d async=%v balanced=%v",
 		gen.id, s.resolvers[s.primary.Load()].addr, dnsx.RecordTypeName(s.cfg.RecordType),
@@ -626,6 +658,42 @@ func (s *Session) hello(ctx context.Context) (*generation, error) {
 		if winner != nil {
 			s.primary.Store(int32(winner.resolver))
 			s.resolvers[winner.resolver].ok(winner.rtt)
+			// fix32 P3: give the other resolvers a grace window
+			// (1.5x winner RTT, floored) to prove they are alive
+			// before balanced mode feeds them. A resolver that
+			// never answered hello may be blackholing; park it
+			// 60s instead of letting it eat balanced queries.
+			answered := map[int]bool{winner.resolver: true}
+			grace := winner.rtt * 3 / 2
+			if grace < 300*time.Millisecond {
+				grace = 300 * time.Millisecond
+			}
+			if grace > 2*time.Second {
+				grace = 2 * time.Second
+			}
+			deadline := time.NewTimer(grace)
+		graceWait:
+			for len(answered) < len(s.resolvers) {
+				select {
+				case res := <-results:
+					if res.rtt >= 0 {
+						answered[res.resolver] = true
+						s.resolvers[res.resolver].ok(res.rtt)
+					}
+				case <-deadline.C:
+					break graceWait
+				case <-ctx.Done():
+					deadline.Stop()
+					return nil, ctx.Err()
+				}
+			}
+			deadline.Stop()
+			for i, r := range s.resolvers {
+				if !answered[i] {
+					r.downTill.Store(time.Now().Add(60 * time.Second).UnixNano())
+					s.logf("taptapdns: resolver %s silent at hello, parked 60s", r.addr)
+				}
+			}
 			return s.newGeneration(sessionID, nonce, winner.ack)
 		}
 		lastErr = errors.New("no resolver answered hello")
@@ -810,12 +878,36 @@ func (s *Session) exchangeOn(ctx context.Context, sock net.PacketConn, r *resolv
 // data queries use pickResolver and may exceed the limit).
 func (s *Session) pickResolverSlot() *resolverState {
 	start := int(s.rrCounter.Add(1))
+	// fix32 P3: in balanced mode only use resolvers whose RTT
+	// EMA is within 1.3x of the best (+10ms); a much slower
+	// resolver mostly adds reorder. A resolver with no success
+	// for 30s may probe with one query (inflight 0) so a stale
+	// EMA cannot exclude it forever.
+	var bestEMA int64
+	if s.cfg.ResolverMode == ResolverBalanced {
+		for _, r := range s.resolvers {
+			if r.healthy() {
+				if ema := r.rttEMA.Load(); ema > 0 && (bestEMA == 0 || ema < bestEMA) {
+					bestEMA = ema
+				}
+			}
+		}
+	}
 	var best *resolverState
 	bestLoad := float64(1 << 30)
 	for i := 0; i < len(s.resolvers); i++ {
 		r := s.resolvers[(start+i)%len(s.resolvers)]
 		if !r.hasSlot() {
 			continue
+		}
+		if bestEMA > 0 {
+			if ema := r.rttEMA.Load(); ema > bestEMA*13/10+int64(10*time.Millisecond) {
+				probe := r.inflight.Load() == 0 &&
+					time.Since(time.Unix(0, r.lastOk.Load())) > 30*time.Second
+				if !probe {
+					continue
+				}
+			}
 		}
 		load := float64(r.inflight.Load()) / float64(max(resolverLimitMin, r.limit.Load()))
 		if load < bestLoad {
@@ -1177,12 +1269,35 @@ func (s *Session) sendLoop(gen *generation) {
 	credit := 0
 	lastExpire := time.Now()
 	var lastSeed, lastIdlePoll time.Time
-	expireAfter := s.cfg.QueryTimeout
-	if expireAfter > 1500*time.Millisecond {
-		// Async outstanding expiry: a held long-poll returns in
-		// 250ms + RTT; 2s kept dead queries (and their resolver
-		// slots) counted long after the resolver dropped them.
-		expireAfter = 1500 * time.Millisecond
+	// fix32 P4: outstanding expiry = clamp(3x slowest resolver
+	// srtt, 1.5s, 4s). Fixed 1.5s judged healthy responses lost
+	// when loaded RTT passed it (fix30 loaded ping 1.9s).
+	expireAfter := func() time.Duration {
+		var srtt int64
+		for _, r := range s.resolvers {
+			if ema := r.rttEMA.Load(); ema > srtt {
+				srtt = ema
+			}
+		}
+		d := 3 * time.Duration(srtt)
+		if d < 1500*time.Millisecond {
+			d = 1500 * time.Millisecond
+		}
+		if d > 4*time.Second {
+			d = 4 * time.Second
+		}
+		return d
+	}
+	// fix32 P2: expired queries return their poll token while
+	// the session is active, so loss cannot extinguish the
+	// poll population (the fix31 collapse).
+	expire := func() {
+		if n := gen.outExpire(expireAfter()); n > 0 {
+			s.stats.timeouts.Add(uint64(n))
+			if gen.active(2 * time.Second) {
+				credit = min(s.cfg.Burst, credit+n)
+			}
+		}
 	}
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
@@ -1190,11 +1305,10 @@ func (s *Session) sendLoop(gen *generation) {
 		if gen.ctx.Err() != nil {
 			return
 		}
+		gen.creditGauge.Store(int32(credit))
 		if time.Since(lastExpire) > 20*time.Millisecond {
 			lastExpire = time.Now()
-			if n := gen.outExpire(expireAfter); n > 0 {
-				s.stats.timeouts.Add(uint64(n))
-			}
+			expire()
 		}
 		// Drain tokens into local credit; credit+tokens together
 		// never exceed Burst (seeds below respect the same cap).
@@ -1256,9 +1370,7 @@ func (s *Session) sendLoop(gen *generation) {
 		case <-gen.tokens:
 			credit = min(s.cfg.Burst, credit+1)
 		case <-tick.C:
-			if n := gen.outExpire(expireAfter); n > 0 {
-				s.stats.timeouts.Add(uint64(n))
-			}
+			expire()
 			inflight := gen.inflight()
 			now := time.Now()
 			switch {
@@ -1460,14 +1572,20 @@ func (s *Session) reorderFlusher(gen *generation) {
 
 func (s *Session) deliverResponse(gen *generation, resp wire.Frame) {
 	if resp.Flags&wire.FlagPong != 0 {
-		// No token for a pong: empty pulls must die off, or the
-		// pipeline stays at max qps answering itself. (A pong
-		// replacement token was tried in the fix31 live retest
-		// and collapsed sim download 1170->132 KB/s: parked
-		// polls saturated inflight and delayed ACKs behind
-		// pong seq gaps. The live pong flood was the stall
-		// breaker, now rate-gated in sendLoop.)
+		// fix32 P2 (only together with server P1): a pong now
+		// means a poll was held the full long-poll and still
+		// found no data, so returning one token merely keeps
+		// the poll population alive instead of letting it die
+		// (fix31: pong = no token + BulkHold=0 instant pongs
+		// extinguished the population to 0.13 Mbps on XL).
+		// Population stays bounded by Workers/AIMD/burst.
 		s.stats.pongs.Add(1)
+		if gen.tokens != nil {
+			select {
+			case gen.tokens <- struct{}{}:
+			default:
+			}
+		}
 		return
 	}
 	if resp.Flags&wire.FlagData != 0 && len(resp.Payload) > 0 {
@@ -1481,13 +1599,23 @@ func (s *Session) deliverResponse(gen *generation, resp wire.Frame) {
 			// KCP header cmd at [4]: 81=PUSH, 82=ACK (FEC
 			// shifts it; then clock as PUSH anyway).
 			tokens := 1
-			if gen.fecPar > 0 {
-				tokens = s.cfg.PollMult
+			// fix32 P2/Q3: PollMult multiplication only while
+			// inflight is below the poll target; at target a
+			// data response merely replaces its own query, so
+			// the population cannot run away to the caps.
+			pollTarget := s.cfg.Workers
+			if s.cfg.MaxPolls > 0 {
+				pollTarget = s.cfg.MaxPolls
 			}
-			for _, pkt := range packets {
-				if len(pkt) > 4 && pkt[4] == 81 {
+			if gen.inflight() < pollTarget {
+				if gen.fecPar > 0 {
 					tokens = s.cfg.PollMult
-					break
+				}
+				for _, pkt := range packets {
+					if len(pkt) > 4 && pkt[4] == 81 {
+						tokens = s.cfg.PollMult
+						break
+					}
 				}
 			}
 			for i := 0; i < tokens; i++ {
@@ -1836,4 +1964,39 @@ func (s *Session) Close() error {
 		}
 	}
 	return nil
+}
+
+// statsLoop logs one counter line every 5s (fix32 P5).
+func (s *Session) statsLoop(gen *generation) {
+	defer gen.wg.Done()
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-gen.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		st := s.Stats()
+		tokens := 0
+		if gen.tokens != nil {
+			tokens = len(gen.tokens)
+		}
+		var rb strings.Builder
+		for _, r := range s.resolvers {
+			down := time.Until(time.Unix(0, r.downTill.Load()))
+			if down < 0 {
+				down = 0
+			}
+			fmt.Fprintf(&rb, " [%s inflight=%d limit=%d rttEMA=%dms down=%s errors=%d]",
+				r.addr, r.inflight.Load(), r.limit.Load(),
+				r.rttEMA.Load()/int64(time.Millisecond), down.Round(time.Second), r.errors.Load())
+		}
+		s.logf("taptapdns stats queries=%d responses=%d pongs=%d timeouts=%d qerrors=%d dups=%d reordered=%d inflight=%d tokens=%d credit=%d downBytes=%d upBytes=%d kcpRetrans=%d kcpFastRetrans=%d kcpEarlyRetrans=%d kcpLost=%d kcpRepeat=%d resolvers:%s",
+			st.QueriesSent, st.Responses, st.Pongs, st.QueryTimeouts,
+			st.QueryErrors, st.DupResponses, st.Reordered, st.Inflight,
+			tokens, gen.creditGauge.Load(), st.DownBytes, st.UpBytes,
+			st.KCPRetrans, st.KCPFastRetrans, st.KCPEarlyRetrans,
+			st.KCPLost, st.KCPRepeat, rb.String())
+	}
 }

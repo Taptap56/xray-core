@@ -173,7 +173,7 @@ func buildClientConfig(config *Config) (tdclient.Config, error) {
 		FECParity:         0,
 		FECSet:            true,
 		DownMTU:           905,
-		Window:            1024,
+		Window:            512,
 		KCPInterval:       10,
 		KCPResend:         2,
 		KCPResendSet:      true,
