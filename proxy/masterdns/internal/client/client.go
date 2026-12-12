@@ -31,7 +31,8 @@ import (
 const (
 	// TAPTAP-FORK: 1232 (was 4096) — same lesson as DNSTT fix18:
 	// large EDNS invites fragmented UDP responses that mobile
-	// carriers (XL) drop; download MTU is capped at 500 anyway.
+	// carriers (XL) drop; download MTU is probed per resolver (~833 observed; response
+	// = question echo + payload + RR overhead must stay under 1232).
 	EDnsSafeUDPSize = 1232
 )
 

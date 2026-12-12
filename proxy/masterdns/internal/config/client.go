@@ -258,8 +258,8 @@ func defaultClientConfig() ClientConfig {
 		ARQControlPacketTTLSeconds:            1200.0,
 		ARQMaxDataRetries:                     1200,
 		ARQDataNackMaxGap:                     16,
-		ARQDataNackInitialDelaySeconds:        0.1,
-		ARQDataNackRepeatSeconds:              1.0,
+		ARQDataNackInitialDelaySeconds:        0.05,
+		ARQDataNackRepeatSeconds:              0.4,
 		ARQTerminalDrainTimeoutSec:            120.0,
 		ARQTerminalAckWaitTimeoutSec:          90.0,
 	}
@@ -457,8 +457,8 @@ func finalizeClientConfig(cfg ClientConfig) (ClientConfig, error) {
 	cfg.ARQMaxDataRetries = clampInt(defaultIntBelow(cfg.ARQMaxDataRetries, 1, 128), 5, 100000)
 	dataNackGapCap := min(min(max(cfg.ARQWindowSize/8, 16), 128), cfg.ARQWindowSize-1)
 	cfg.ARQDataNackMaxGap = clampInt(defaultIntBelow(cfg.ARQDataNackMaxGap, 0, 16), 0, dataNackGapCap)
-	cfg.ARQDataNackInitialDelaySeconds = clampFloat(defaultFloatAtMostZero(cfg.ARQDataNackInitialDelaySeconds, 0.1), 0.01, 60.0)
-	cfg.ARQDataNackRepeatSeconds = clampFloat(defaultFloatAtMostZero(cfg.ARQDataNackRepeatSeconds, 1.0), 0.01, 60.0)
+	cfg.ARQDataNackInitialDelaySeconds = clampFloat(defaultFloatAtMostZero(cfg.ARQDataNackInitialDelaySeconds, 0.05), 0.01, 60.0)
+	cfg.ARQDataNackRepeatSeconds = clampFloat(defaultFloatAtMostZero(cfg.ARQDataNackRepeatSeconds, 0.4), 0.01, 60.0)
 	cfg.ARQTerminalDrainTimeoutSec = clampFloat(defaultFloatAtMostZero(cfg.ARQTerminalDrainTimeoutSec, 120.0), 10.0, 3600.0)
 	cfg.ARQTerminalAckWaitTimeoutSec = clampFloat(defaultFloatAtMostZero(cfg.ARQTerminalAckWaitTimeoutSec, 90.0), 5.0, 3600.0)
 

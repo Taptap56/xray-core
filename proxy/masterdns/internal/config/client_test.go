@@ -307,8 +307,8 @@ ENCRYPTION_KEY = "secret"
 	if cfg.ARQDataNackMaxGap != 16 {
 		t.Fatalf("unexpected ARQ data NACK gap default: got=%d want=16", cfg.ARQDataNackMaxGap)
 	}
-	if cfg.ARQDataNackRepeatSeconds != 1.0 {
-		t.Fatalf("unexpected ARQ data NACK repeat default: got=%v want=%v", cfg.ARQDataNackRepeatSeconds, 1.0)
+	if cfg.ARQDataNackRepeatSeconds != 0.4 {
+		t.Fatalf("unexpected ARQ data NACK repeat default: got=%v want=%v", cfg.ARQDataNackRepeatSeconds, 0.4)
 	}
 	if cfg.ARQMaxControlRetries != 400 || cfg.ARQMaxDataRetries != 1200 {
 		t.Fatalf("unexpected arq retry defaults: control=%d data=%d", cfg.ARQMaxControlRetries, cfg.ARQMaxDataRetries)

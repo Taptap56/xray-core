@@ -71,6 +71,13 @@ verbatim into `test_helpers_test.go`).
    sticky preferred resolver instead of dynamic balancing;
    multi-target selection keeps the upstream data-like gate.
 
+8. `internal/config/client.go` (fix27, from Claude's patched
+   source): upstream client defaults for ARQ data NACK are
+   0.05s initial delay / 0.4s repeat (was 0.1/1.0), matching
+   the embedded handler's tuning defaults; the handler still
+   overrides nackdelay to 0.03. Server tree default
+   `ARQ_DATA_NACK_REPEAT_SECONDS` is 0.3.
+
 Everything else — `proxy/masterdns/masterdns.go`, `udp.go`,
 `cmd/udprelay/` (server-side UDP-over-TCP relay, original fork code),
 `config.proto`, `infra/conf/masterdns.go` — is original xray-core
