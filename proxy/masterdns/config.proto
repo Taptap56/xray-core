@@ -40,4 +40,13 @@ message Config {
   // filter TXT tunnel queries to public resolvers while SVCB/HTTPS
   // pass, as proven by the DNSTT outbound.
   uint32 record_type = 6;
+  // Optional per-entry client tuning, "key=value;key=value"
+  // (fix25). Keys: batch(1-8), dup(1-5), setupdup(1-6),
+  // maxdown(100-1200), mindown(40-400), maxup(38-150),
+  // workers(2-8), ping(0.05-1.0s), nackgap(0-64),
+  // rto(0.1-2.0s), strategy(0-9), microburst(0/1).
+  // Out-of-range values are clamped, unknown keys ignored.
+  // Empty means the fix25 download defaults (batch=1, dup=1,
+  // setupdup=2, maxdown=1200).
+  string tuning = 7;
 }

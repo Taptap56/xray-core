@@ -55,7 +55,16 @@ type Config struct {
 	// 64 = SVCB ("1F"), 16 = TXT (upstream). Some carriers (XL)
 	// filter TXT tunnel queries to public resolvers while SVCB/HTTPS
 	// pass, as proven by the DNSTT outbound.
-	RecordType    uint32 `protobuf:"varint,6,opt,name=record_type,json=recordType,proto3" json:"record_type,omitempty"`
+	RecordType uint32 `protobuf:"varint,6,opt,name=record_type,json=recordType,proto3" json:"record_type,omitempty"`
+	// Optional per-entry client tuning, "key=value;key=value"
+	// (fix25). Keys: batch(1-8), dup(1-5), setupdup(1-6),
+	// maxdown(100-1200), mindown(40-400), maxup(38-150),
+	// workers(2-8), ping(0.05-1.0s), nackgap(0-64),
+	// rto(0.1-2.0s), strategy(0-9), microburst(0/1).
+	// Out-of-range values are clamped, unknown keys ignored.
+	// Empty means the fix25 download defaults (batch=1, dup=1,
+	// setupdup=2, maxdown=1200).
+	Tuning        string `protobuf:"bytes,7,opt,name=tuning,proto3" json:"tuning,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -132,11 +141,18 @@ func (x *Config) GetRecordType() uint32 {
 	return 0
 }
 
+func (x *Config) GetTuning() string {
+	if x != nil {
+		return x.Tuning
+	}
+	return ""
+}
+
 var File_proxy_masterdns_config_proto protoreflect.FileDescriptor
 
 const file_proxy_masterdns_config_proto_rawDesc = "" +
 	"\n" +
-	"\x1cproxy/masterdns/config.proto\x12\x14xray.proxy.masterdns\"\x9f\x01\n" +
+	"\x1cproxy/masterdns/config.proto\x12\x14xray.proxy.masterdns\"\xb7\x01\n" +
 	"\x06Config\x12\x16\n" +
 	"\x06domain\x18\x01 \x01(\tR\x06domain\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x16\n" +
@@ -144,7 +160,8 @@ const file_proxy_masterdns_config_proto_rawDesc = "" +
 	"\tresolvers\x18\x04 \x03(\tR\tresolvers\x12\x14\n" +
 	"\x05relay\x18\x05 \x01(\tR\x05relay\x12\x1f\n" +
 	"\vrecord_type\x18\x06 \x01(\rR\n" +
-	"recordTypeB^\n" +
+	"recordType\x12\x16\n" +
+	"\x06tuning\x18\a \x01(\tR\x06tuningB^\n" +
 	"\x18com.xray.proxy.masterdnsP\x01Z)github.com/xtls/xray-core/proxy/masterdns\xaa\x02\x14Xray.Proxy.Masterdnsb\x06proto3"
 
 var (

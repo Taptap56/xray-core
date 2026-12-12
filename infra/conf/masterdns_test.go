@@ -31,6 +31,25 @@ func TestMasterDnsConfig(t *testing.T) {
 			},
 		},
 		{
+			// fix25: tuning passes through untouched (parsed and
+			// clamped by the outbound handler, not here).
+			Input: `{
+				"domain": "mdns.example.com",
+				"key": "test-key",
+				"method": 2,
+				"record_type": 65,
+				"tuning": "batch=1;dup=1;maxdown=1200"
+			}`,
+			Parser: loadJSON(creator),
+			Output: &masterdns.Config{
+				Domain:     "mdns.example.com",
+				Key:        "test-key",
+				Method:     2,
+				RecordType: 65,
+				Tuning:     "batch=1;dup=1;maxdown=1200",
+			},
+		},
+		{
 			// Empty resolvers: the outbound handler defaults to
 			// ["1.1.1.1"]; Build keeps them empty.
 			Input: `{

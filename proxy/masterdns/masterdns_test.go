@@ -56,13 +56,28 @@ func TestBuildClientConfigDefaults(t *testing.T) {
 	if cfg.LogLevel != "INFO" {
 		t.Fatalf("unexpected log level %q", cfg.LogLevel)
 	}
-	// fix23 fast startup: no burst tests, 1s MTU probe, MTU cap kept.
+	// fix23 fast startup: no burst tests, 1s MTU probe.
 	if cfg.MicroBurstTestEnabled || cfg.RecheckBurstTestEnabled {
 		t.Fatal("burst tests must be off for fast startup")
 	}
-	if cfg.MTUTestTimeout != 1.0 || cfg.MTUTestRetries != 2 || cfg.MaxDownloadMTU != 500 {
-		t.Fatalf("unexpected MTU settings: timeout=%v retries=%d maxDown=%d",
-			cfg.MTUTestTimeout, cfg.MTUTestRetries, cfg.MaxDownloadMTU)
+	if cfg.MTUTestTimeout != 1.0 || cfg.MTUTestRetries != 2 {
+		t.Fatalf("unexpected MTU settings: timeout=%v retries=%d",
+			cfg.MTUTestTimeout, cfg.MTUTestRetries)
+	}
+	// fix25 download defaults: no ACK packing, no duplication
+	// (setup keeps 2), download MTU cap 1200, ARQ window stays
+	// at the upstream 600.
+	if cfg.MaxPacketsPerBatch != 1 || cfg.PacketDuplicationCount != 1 ||
+		cfg.SetupPacketDuplicationCount != 2 || cfg.MaxDownloadMTU != 1200 {
+		t.Fatalf("unexpected fix25 defaults: batch=%d dup=%d setupdup=%d maxdown=%d",
+			cfg.MaxPacketsPerBatch, cfg.PacketDuplicationCount,
+			cfg.SetupPacketDuplicationCount, cfg.MaxDownloadMTU)
+	}
+	if cfg.ARQWindowSize != 600 {
+		t.Fatalf("ARQ window must stay 600, got %d", cfg.ARQWindowSize)
+	}
+	if cfg.RecordType != 65 {
+		t.Fatalf("record type must default to 65 (1FT2), got %d", cfg.RecordType)
 	}
 	if len(cfg.Domains) != 1 || cfg.Domains[0] != "mdns.example.com" {
 		t.Fatalf("unexpected domains %v", cfg.Domains)

@@ -168,8 +168,7 @@ func buildClientConfig(config *Config) (mdconfig.ClientConfig, error) {
 	// cost many DNS round trips before the session even starts;
 	// with 2-3 known-good resolvers they are not worth delaying the
 	// first connection. A 1s MTU probe timeout halves the worst
-	// case per probe round vs upstream's 2s. Protocol semantics and
-	// MaxDownloadMTU (500) are unchanged.
+	// case per probe round vs upstream's 2s.
 	// Record type: default HTTPS (1FT2) — XL filters TXT tunnel
 	// queries to public resolvers, SVCB/HTTPS pass (DNSTT-proven).
 	switch config.RecordType {
@@ -184,7 +183,23 @@ func buildClientConfig(config *Config) (mdconfig.ClientConfig, error) {
 	cfg.RecheckBurstTestEnabled = false
 	cfg.MTUTestTimeout = 1.0
 	cfg.MTUTestRetries = 2
-	cfg.MaxDownloadMTU = 500
+	// Download tuning (fix25, phone + VPS proven): download is
+	// only pulled by outgoing queries (ACK/ping), so packing up
+	// to 8 ACKs per query with duplication 2 contracted the pull
+	// ratio to ~0.25 and stalled/burst download (0.85 Mbps,
+	// jitter 807 on the phone) while upload was immune.
+	// batch=1 + dup=1 keeps one pull per ACK; setup packets keep
+	// dup=2 for session-init reliability. MaxDownloadMTU
+	// 500 -> 1200: the probed synced download MTU rises to ~833
+	// via Cloudflare and 1-resolver download rose ~61% in VPS
+	// tests without breaking upload. The ARQ window stays at
+	// the upstream 600 (raising it to 4096 made download worse).
+	// Per-entry overrides come from config.Tuning (tuning.go).
+	cfg.MaxPacketsPerBatch = 1
+	cfg.PacketDuplicationCount = 1
+	cfg.SetupPacketDuplicationCount = 2
+	cfg.MaxDownloadMTU = 1200
+	applyTuning(&cfg, config.Tuning)
 	// INFO so MTU/session progress is visible in the xray log
 	// (forwarded by logWriter; set loglevel=info to see it).
 	cfg.LogLevel = "INFO"
@@ -254,6 +269,10 @@ func (c *Client) startLocked() error {
 	// Warning severity so the milestones are visible at the app's
 	// default loglevel=warning. Domain/resolvers only, never the key.
 	errors.LogWarning(context.Background(), "masterdns: starting tunnel (pre-warm): domain=", strings.TrimSpace(c.config.Domain), " resolvers=", cfg.Resolvers, " — MTU test + session init running")
+	// Effective tuning after defaults + per-entry overrides +
+	// finalize clamps (never the key), so a phone log proves
+	// which values actually ran.
+	errors.LogWarning(context.Background(), "masterdns: tuning effective: ", tuningSummary(cfg))
 	go func() {
 		err := md.Run(ctx)
 		c.mu.Lock()

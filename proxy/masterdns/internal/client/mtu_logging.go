@@ -115,6 +115,19 @@ func (c *Client) logMTUCompletion(validConns []Connection) {
 		len(validConns),
 		totalResolvers,
 	)
+	// TAPTAP-FORK (fix25): one grep-able line proving how many
+	// resolvers are valid vs actually active in the pool after
+	// MTU testing (the table above is per-resolver detail).
+	activeResolvers := len(validConns)
+	if c.balancer != nil {
+		activeResolvers = c.balancer.ActiveCount()
+	}
+	c.log.Infof(
+		"masterdns resolvers: valid=%d active=%d total=%d",
+		len(validConns),
+		activeResolvers,
+		totalResolvers,
+	)
 	c.log.Infof(
 		"<blue>Note:</blue> Each packet will be sent <yellow>%d</yellow> times to improve reliability.",
 		c.cfg.PacketDuplicationCount,
