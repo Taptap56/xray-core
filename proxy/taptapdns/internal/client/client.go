@@ -246,6 +246,8 @@ type generation struct {
 
 	inflightPolls atomic.Int32
 	lastActivity  atomic.Int64 // unix nano of last data frame either way
+	lastDown      atomic.Int64 // unix nano of last down data frame (poll pacing)
+	downFrames    atomic.Uint64 // down data frames total (poll pacing rate)
 
 	pconn   *packetConn
 	kcp     *kcp.UDPSession
@@ -493,6 +495,7 @@ func (s *Session) newGeneration(sessionID uint16, nonce uint32, ack wire.HelloAc
 	}
 	gen.ctx, gen.cancel = context.WithCancel(s.ctx)
 	gen.lastActivity.Store(time.Now().UnixNano())
+	gen.lastDown.Store(time.Now().UnixNano())
 	gen.pconn = &packetConn{gen: gen, sess: s, closed: make(chan struct{})}
 
 	kcpConn, err := kcp.NewConn4(uint32(sessionID), dummyAddr{}, nil, fecData, fecPar, false, gen.pconn)
@@ -648,13 +651,21 @@ type queryJob struct {
 // server's resequencer relies on.
 func (s *Session) dispatch(gen *generation, dataJobs, pollJobs chan<- queryJob) {
 	defer gen.wg.Done()
+	// Poll pacing rate sample: down data frames per second.
+	rateAt := time.Now()
+	rateCount := gen.downFrames.Load()
+	downRate := 0.0
 	for {
 		if gen.ctx.Err() != nil {
 			return
 		}
-		active := gen.active(2 * time.Second)
+		downAge := time.Since(time.Unix(0, gen.lastDown.Load()))
+		if now := time.Now(); now.Sub(rateAt) >= 300*time.Millisecond {
+			downRate = float64(gen.downFrames.Load()-rateCount) / now.Sub(rateAt).Seconds()
+			rateAt, rateCount = now, gen.downFrames.Load()
+		}
 		wait := 50 * time.Millisecond
-		if active {
+		if downAge < 2*time.Second {
 			wait = 0 // poll immediately; server long-poll paces us
 		}
 		var first []byte
@@ -697,8 +708,16 @@ func (s *Session) dispatch(gen *generation, dataJobs, pollJobs chan<- queryJob) 
 			gen.lastActivity.Store(time.Now().UnixNano())
 			s.stats.dataUp.Add(1)
 		} else {
+			// Poll pacing (fix36): full poll population only while
+			// down data is actually flowing. Background traffic
+			// keeping the session "active" used to pin 128 polls
+			// cycling on instant PONGs (~1.600 qps idle on the
+			// phone). Held polls wake the moment data arrives and
+			// the cap ramps back within milliseconds, so bulk
+			// download and first-byte latency are untouched.
 			maxPolls := int32(2)
-			if active {
+			switch {
+			case downAge < 150*time.Millisecond && downRate > 15:
 				// Keep half the workers free to carry ACK/data
 				// immediately; held polls must not starve the
 				// ACK clock (that was a retransmit storm).
@@ -706,6 +725,8 @@ func (s *Session) dispatch(gen *generation, dataJobs, pollJobs chan<- queryJob) 
 				if s.cfg.MaxPolls > 0 {
 					maxPolls = int32(s.cfg.MaxPolls)
 				}
+			case downAge < 2*time.Second:
+				maxPolls = 8
 			}
 			if gen.inflightPolls.Add(1) > maxPolls {
 				gen.inflightPolls.Add(-1)
@@ -905,6 +926,8 @@ func (s *Session) deliverResponse(gen *generation, resp wire.Frame) {
 			return
 		}
 		gen.lastActivity.Store(time.Now().UnixNano())
+		gen.lastDown.Store(time.Now().UnixNano())
+		gen.downFrames.Add(1)
 		s.stats.dataDn.Add(1)
 		for _, p := range packets {
 			s.stats.downBytes.Add(uint64(len(p)))
