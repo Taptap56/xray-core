@@ -9,7 +9,7 @@ import (
 )
 
 // Per-entry TaptapDNS client tuning: the outbound's "tuning" string
-// is "key=value;key=value", e.g. "workers=256;fecparity=0;window=512".
+// is "key=value;key=value", e.g. "workers=256;fecparity=0;window=1024".
 // Empty means the engine defaults (see buildClientConfig). Values
 // are clamped to the ranges below; unknown keys and unparsable
 // values are ignored, so a typo — or a leftover MasterDnsVPN tuning
@@ -21,29 +21,20 @@ import (
 //
 // Keys (range -> client config field):
 //
-//	workers    1-4096   Workers (parallel synchronous query
-//	                    workers, default 256; async: max in flight)
+//	workers    1-512    Workers (parallel query workers, default 256)
 //	fecdata    1-128    FECData (proposal; server decides)
 //	fecparity  0-64     FECParity (0 = no FEC)
-//	window     16-8192  Window (KCP window proposal, negotiated in
-//	                    hello; server caps, default 512)
+//	window     16-8192  Window (KCP window, packets)
 //	interval   1-100    KCPInterval (ms)
 //	resend     0-10     KCPResend (0 disables fast retransmit)
-//	nodelay    0/1      KCPNoDelay (default 1)
-//	downmtu    100-1400 DownMTU (requested; server caps honestly)
+//	downmtu    100-1232 DownMTU (requested; server caps)
 //	upmtu      50-500   UpMTU (cap only; larger than the query-name
 //	                    budget is ignored by the engine)
-//	hold       0-200    ReorderHoldMs (resequencer gap, ms; default 10, 0 = dedup only)
+//	hold       1-200    ReorderHoldMs (response resequencer gap, ms)
 //	pending    16-65536 ReorderMaxPending (resequencer cap, default 4096)
-//	polls      0-4096   MaxPolls (inflight polls, 0 = workers)
-//	balanced   0/1      ResolverMode (0 sticky, 1 balanced, default 0)
+//	polls      0-512    MaxPolls (inflight polls while active, 0 = workers/2)
+//	balanced   0/1      ResolverMode (0 sticky primary, 1 balanced)
 //	blockquic  0/1      BlockQUIC (drop UDP/443, default 1)
-//	async      0/1      Async token-clock pipeline (default 0 = fix30 workers; 1 = fix31 experiment)
-//	sockets    1-16     Sockets (async-only UDP sockets, default 4)
-//	pollmult   1-8      PollMult (async-only poll tokens per data response, default 3)
-//	burst      16-4096  Burst (async-only poll-token bucket cap, default 256)
-//	dupq       1-3      Dup (send each query to N resolvers, default 1)
-//	edns       512-4096 EDNSSize (advertised EDNS UDP size, default 1232)
 func applyTuning(cfg *tdclient.Config, tuning string) {
 	for _, part := range strings.Split(tuning, ";") {
 		key, value, ok := strings.Cut(strings.TrimSpace(part), "=")
@@ -57,7 +48,7 @@ func applyTuning(cfg *tdclient.Config, tuning string) {
 		}
 		switch key {
 		case "workers":
-			setClampedInt(&cfg.Workers, value, 1, 4096)
+			setClampedInt(&cfg.Workers, value, 1, 512)
 		case "fecdata":
 			setClampedInt(&cfg.FECData, value, 1, 128)
 		case "fecparity":
@@ -73,51 +64,23 @@ func applyTuning(cfg *tdclient.Config, tuning string) {
 				cfg.KCPResendSet = true
 			}
 		case "downmtu":
-			setClampedInt(&cfg.DownMTU, value, 100, 1400)
+			setClampedInt(&cfg.DownMTU, value, 100, 1232)
 		case "upmtu":
 			setClampedInt(&cfg.UpMTU, value, 50, 500)
 		case "hold":
-			if setClampedInt(&cfg.ReorderHoldMs, value, 0, 200) {
-				cfg.ReorderHoldSet = true
-			}
+			setClampedInt(&cfg.ReorderHoldMs, value, 1, 200)
 		case "pending":
 			setClampedInt(&cfg.ReorderMaxPending, value, 16, 65536)
 		case "polls":
-			setClampedInt(&cfg.MaxPolls, value, 0, 4096)
+			setClampedInt(&cfg.MaxPolls, value, 0, 512)
 		case "balanced":
 			var v int
 			if setClampedInt(&v, value, 0, 1) {
-				cfg.ResolverModeSet = true
 				if v == 1 {
 					cfg.ResolverMode = tdclient.ResolverBalanced
 				} else {
 					cfg.ResolverMode = tdclient.ResolverSticky
 				}
-			}
-		case "async":
-			var v int
-			if setClampedInt(&v, value, 0, 1) {
-				cfg.Async = v == 1
-				cfg.AsyncSet = true
-			}
-		case "sockets":
-			setClampedInt(&cfg.Sockets, value, 1, 16)
-		case "pollmult":
-			setClampedInt(&cfg.PollMult, value, 1, 8)
-		case "burst":
-			setClampedInt(&cfg.Burst, value, 16, 4096)
-		case "dupq":
-			setClampedInt(&cfg.Dup, value, 1, 3)
-		case "edns":
-			var v int
-			if setClampedInt(&v, value, 512, 4096) {
-				cfg.EDNSSize = uint16(v)
-			}
-		case "nodelay":
-			var v int
-			if setClampedInt(&v, value, 0, 1) {
-				cfg.KCPNoDelay = v
-				cfg.KCPNoDelaySet = true
 			}
 		case "blockquic":
 			var v int
@@ -163,15 +126,10 @@ func tuningSummary(cfg tdclient.Config) string {
 	if cfg.BlockQUIC {
 		blockquic = 1
 	}
-	async := 0
-	if cfg.Async {
-		async = 1
-	}
 	return fmt.Sprintf(
-		"workers=%d fec=%d:%d window=%d interval=%d resend=%d nodelay=%d downmtu=%d upmtu=%d hold=%d pending=%d polls=%d balanced=%d blockquic=%d async=%d sockets=%d pollmult=%d burst=%d dupq=%d edns=%d record=%d",
+		"workers=%d fec=%d:%d window=%d interval=%d resend=%d downmtu=%d upmtu=%d hold=%d pending=%d polls=%d balanced=%d blockquic=%d record=%d",
 		cfg.Workers, cfg.FECData, cfg.FECParity, cfg.Window,
-		cfg.KCPInterval, cfg.KCPResend, cfg.KCPNoDelay, cfg.DownMTU, cfg.UpMTU,
-		cfg.ReorderHoldMs, cfg.ReorderMaxPending, cfg.MaxPolls, balanced, blockquic,
-		async, cfg.Sockets, cfg.PollMult, cfg.Burst, cfg.Dup, cfg.EDNSSize, cfg.RecordType,
+		cfg.KCPInterval, cfg.KCPResend, cfg.DownMTU, cfg.UpMTU,
+		cfg.ReorderHoldMs, cfg.ReorderMaxPending, cfg.MaxPolls, balanced, blockquic, cfg.RecordType,
 	)
 }

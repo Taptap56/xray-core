@@ -62,14 +62,10 @@ func TestBuildClientConfigDefaults(t *testing.T) {
 			t.Fatalf("default resolver %d = %q, want %q", i, cfg.Resolvers[i], want)
 		}
 	}
-	// fix33: fix30 basis — sync workers 256, sticky, async off,
-	// hold 10, window 512, FEC off.
 	if cfg.Workers != 256 || cfg.FECData != 10 || cfg.FECParity != 0 || !cfg.FECSet ||
 		cfg.Window != 512 || cfg.KCPInterval != 10 || cfg.KCPResend != 2 ||
 		cfg.DownMTU != 905 || cfg.ReorderHoldMs != 10 || cfg.ReorderMaxPending != 4096 ||
-		cfg.ResolverMode != tdclient.ResolverSticky || !cfg.BlockQUIC ||
-		cfg.Async || cfg.Sockets != 4 || cfg.PollMult != 3 || cfg.Burst != 256 ||
-		cfg.Dup != 1 || cfg.EDNSSize != 1232 {
+		cfg.ResolverMode != tdclient.ResolverSticky || !cfg.BlockQUIC {
 		t.Fatalf("unexpected engine defaults: %s", tuningSummary(cfg))
 	}
 	if cfg.Protect != nil {
@@ -94,8 +90,7 @@ func TestTuningAllKeys(t *testing.T) {
 	cfg, err := buildClientConfig(&Config{
 		Domain: "mdns.example.com", Key: "k", Method: 2,
 		Tuning: "workers=48;fecdata=20;fecparity=4;window=512;interval=5;" +
-			"resend=0;downmtu=1000;upmtu=110;hold=25;balanced=0;blockquic=0;" +
-			"async=0;sockets=8;pollmult=4;burst=512;dupq=2;edns=1400;nodelay=0;polls=64;pending=8192",
+			"resend=0;downmtu=1000;upmtu=110;hold=25;balanced=1;blockquic=0",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -103,10 +98,7 @@ func TestTuningAllKeys(t *testing.T) {
 	if cfg.Workers != 48 || cfg.FECData != 20 || cfg.FECParity != 4 ||
 		cfg.Window != 512 || cfg.KCPInterval != 5 || cfg.KCPResend != 0 ||
 		cfg.DownMTU != 1000 || cfg.UpMTU != 110 || cfg.ReorderHoldMs != 25 ||
-		cfg.ResolverMode != tdclient.ResolverSticky || cfg.BlockQUIC ||
-		cfg.Async || cfg.Sockets != 8 || cfg.PollMult != 4 || cfg.Burst != 512 ||
-		cfg.Dup != 2 || cfg.EDNSSize != 1400 || cfg.KCPNoDelay != 0 ||
-		cfg.MaxPolls != 64 || cfg.ReorderMaxPending != 8192 {
+		cfg.ResolverMode != tdclient.ResolverBalanced || cfg.BlockQUIC {
 		t.Fatalf("all-keys = %s", tuningSummary(cfg))
 	}
 }
@@ -124,11 +116,11 @@ func TestTuningClampsAndIgnoresGarbage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Workers != 999 { // workers=abc ignored, earlier value stands
-		t.Fatalf("workers = %d, want 999 (garbage ignored)", cfg.Workers)
+	if cfg.Workers != 512 { // workers=abc ignored, earlier clamp stands
+		t.Fatalf("workers = %d, want 512 (clamped, garbage ignored)", cfg.Workers)
 	}
 	if cfg.FECData != 1 || cfg.FECParity != 64 || cfg.Window != 16 ||
-		cfg.KCPInterval != 1 || cfg.KCPResend != 10 || cfg.DownMTU != 1400 ||
+		cfg.KCPInterval != 1 || cfg.KCPResend != 10 || cfg.DownMTU != 1232 ||
 		cfg.UpMTU != 50 || cfg.ResolverMode != tdclient.ResolverBalanced ||
 		!cfg.BlockQUIC {
 		t.Fatalf("clamped = %s", tuningSummary(cfg))

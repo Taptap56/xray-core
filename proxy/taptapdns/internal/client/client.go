@@ -61,27 +61,9 @@ type Config struct {
 
 	Resolvers    []string // default 1.1.1.1, 1.0.0.1, 8.8.8.8, 8.8.4.4
 	ResolverMode ResolverMode
-	// ResolverModeSet distinguishes sticky (0) from unset; unset
-	// defaults to sticky (fix33: back to the fix30 client that
-	// proved out on XL; balanced stays a tuning opt-in).
-	ResolverModeSet bool
-	RecordType      uint16 // dnsx.TypeHTTPS (1FT2, default), TypeSVCB (1F), TypeTXT
+	RecordType   uint16 // dnsx.TypeHTTPS (1FT2, default), TypeSVCB (1F), TypeTXT
 
-	Workers int // parallel synchronous query workers (default 256, fix30); async opt-in: max queries in flight / poll target
-
-	// Async pipeline (fix31 token-clock, opt-in only since
-	// fix33): a few UDP sockets, a fire-and-forget sendLoop and
-	// separate recvLoops. On XL the token population ramped too
-	// slowly and plateaued ~700 qps (fix32 HP down 1.94 Mbps),
-	// while the fix30 synchronous worker pool below proved
-	// 5.58 Mbps + smooth YouTube, so async defaults OFF
-	// (tuning async=1 re-enables the experiment).
-	Async    bool
-	AsyncSet bool
-	Sockets  int // UDP sockets for the async pipeline (default 4)
-	PollMult int // poll tokens per data response (default 3)
-	Burst    int // poll-token bucket cap (default 256)
-	Dup      int // send each query to this many resolvers (default 1)
+	Workers int // parallel query workers (default 256; pull qps = workers/query-cycle, DNSTT pipelines hundreds of queries in flight)
 
 	// FEC proposal; the server's answer is authoritative (both KCP
 	// ends must agree). Default 10 data : 0 parity (fix30: parity
@@ -96,7 +78,7 @@ type Config struct {
 	UpMTU   int // max KCP packet bytes client->server; 0 = fit query name
 	DownMTU int // requested max KCP packet bytes server->client; 0 = 905
 
-	Window            int // KCP window proposal, packets (default 512, fix30; negotiated, server caps)
+	Window            int // KCP send/receive window, packets (default 512)
 	KCPNoDelay        int
 	KCPNoDelaySet     bool
 	KCPInterval       int // KCP update interval ms (default 10)
@@ -104,10 +86,9 @@ type Config struct {
 	KCPResendSet      bool
 	ACKNoDelay        bool // default true
 	ACKNoDelaySet     bool
-	ReorderHoldMs     int // response resequencer gap hold (default 10, fix30; 0 = dedup only)
-	ReorderHoldSet    bool
+	ReorderHoldMs     int           // response resequencer gap hold (default 10)
 	ReorderMaxPending int           // resequencer pending cap before gap skip (default 4096)
-	MaxPolls          int           // max inflight poll queries (0 = Workers; legacy default Workers/2)
+	MaxPolls          int           // max inflight poll queries while active (0 = Workers/2)
 	QueryTimeout      time.Duration // per-query response wait (default 2s)
 	EDNSSize          uint16        // default 1232
 	BlockQUIC         bool          // drop UDP/443 in SOCKS UDP relay (default true)
@@ -116,11 +97,6 @@ type Config struct {
 	// Protect, if set, is called with each UDP socket's fd before use
 	// (Android VpnService.protect when embedding in v2rayNG).
 	Protect func(fd uintptr) error
-
-	// DialPacketConn, if set, creates the UDP sockets instead of
-	// net.ListenUDP. Embedding/test hook (virtual-network sims);
-	// resolvers are still addressed as IP:port.
-	DialPacketConn func() (net.PacketConn, error)
 
 	Logger *log.Logger
 }
@@ -147,24 +123,6 @@ func (c *Config) applyDefaults() error {
 	if c.Workers <= 0 {
 		c.Workers = 256
 	}
-	if !c.ResolverModeSet {
-		c.ResolverMode = ResolverSticky
-	}
-	if !c.AsyncSet {
-		c.Async = false
-	}
-	if c.Sockets <= 0 {
-		c.Sockets = 4
-	}
-	if c.PollMult <= 0 {
-		c.PollMult = 3
-	}
-	if c.Burst <= 0 {
-		c.Burst = 256
-	}
-	if c.Dup <= 0 {
-		c.Dup = 1
-	}
 	if !c.FECSet && c.FECData == 0 && c.FECParity == 0 {
 		c.FECData, c.FECParity = 10, 0
 	}
@@ -186,11 +144,8 @@ func (c *Config) applyDefaults() error {
 	if !c.ACKNoDelaySet {
 		c.ACKNoDelay = true
 	}
-	if !c.ReorderHoldSet && c.ReorderHoldMs == 0 {
+	if c.ReorderHoldMs <= 0 {
 		c.ReorderHoldMs = 10
-	}
-	if c.ReorderHoldMs < 0 {
-		c.ReorderHoldMs = 0
 	}
 	if c.ReorderMaxPending <= 0 {
 		c.ReorderMaxPending = 4096
@@ -229,8 +184,6 @@ type Stats struct {
 	DroppedUp       uint64
 	DroppedDown     uint64
 	Restarts        uint64
-	Inflight        int64
-	Window          int
 	PrimaryResolver string
 	SessionID       uint16
 	UpMTU           int
@@ -241,30 +194,10 @@ type Stats struct {
 
 type resolverState struct {
 	addr     string
-	udpAddr  *net.UDPAddr
 	errors   atomic.Int32 // consecutive
 	downTill atomic.Int64 // unix nano
 	rttEMA   atomic.Int64 // ns
-
-	// fix31 live retest: per-resolver AIMD inflight limit. The
-	// token clock alone floods a fast resolver (pong cycle at
-	// RTT, bulk-hold 0) until it rate-limits, and a blackholing
-	// resolver (Google from the VPS: hello never answers) eats
-	// half the balanced queries. Limit starts modest, grows
-	// slowly on success, halves on error/timeout; repeated
-	// failure parks the resolver briefly.
-	inflight  atomic.Int32
-	limit     atomic.Int32
-	successes atomic.Uint64
-	lastCut   atomic.Int64 // unix nano of last AIMD cut (fix32 P4)
-	lastOk    atomic.Int64 // unix nano of last success (EMA probe)
 }
-
-const (
-	resolverLimitInit = 128
-	resolverLimitMin  = 8
-	resolverLimitMax  = 384
-)
 
 func (r *resolverState) healthy() bool {
 	return time.Now().UnixNano() >= r.downTill.Load()
@@ -272,8 +205,6 @@ func (r *resolverState) healthy() bool {
 
 func (r *resolverState) ok(rtt time.Duration) {
 	r.errors.Store(0)
-	r.downTill.Store(0)
-	r.lastOk.Store(time.Now().UnixNano())
 	for {
 		old := r.rttEMA.Load()
 		next := int64(rtt)
@@ -291,86 +222,6 @@ func (r *resolverState) fail() {
 		r.downTill.Store(time.Now().Add(15 * time.Second).UnixNano())
 		r.errors.Store(0)
 	}
-}
-
-// aimdOK grows the inflight limit (about +1 per 4 successes;
-// fix32 live VPS: +1/8 could not offset even once-per-RTT cuts
-// under continuous resolver rcode shedding, limits floored).
-func (r *resolverState) aimdOK() {
-	r.errors.Store(0)
-	r.downTill.Store(0)
-	r.lastOk.Store(time.Now().UnixNano())
-	if r.successes.Add(1)%4 == 0 {
-		for {
-			lim := r.limit.Load()
-			if lim >= resolverLimitMax {
-				return
-			}
-			if r.limit.CompareAndSwap(lim, lim+1) {
-				return
-			}
-		}
-	}
-}
-
-// aimdFail cuts the inflight limit: hard (halve) on an explicit
-// rcode error (rate-limit shedding), soft (7/8) on a timeout
-// expiry (ordinary loss must not collapse the limit at XL RTT,
-// where BDP needs a large inflight). A resolver that keeps
-// failing (blackhole) is parked so balanced mode stops feeding
-// it, then probed again after the park expires.
-func (r *resolverState) aimdFail(hard bool) {
-	// fix32 P4: at most one cut (and one error count) per RTT.
-	// A burst loss expiring 20 queries at once used to cut the
-	// limit to ~7% and park the resolver; recovery (+1/8
-	// successes) could not keep up, so resolvers parked in turn.
-	interval := r.rttEMA.Load()
-	if interval < int64(50*time.Millisecond) {
-		interval = int64(120 * time.Millisecond)
-	}
-	if interval > int64(time.Second) {
-		interval = int64(time.Second)
-	}
-	now := time.Now().UnixNano()
-	for {
-		last := r.lastCut.Load()
-		if now-last < interval {
-			return
-		}
-		if r.lastCut.CompareAndSwap(last, now) {
-			break
-		}
-	}
-	for {
-		lim := r.limit.Load()
-		// Gentle cuts (fix32): halving once per RTT still
-		// collapsed limits to the floor within a second under
-		// continuous rcode shedding on the live VPS path.
-		next := max(16, lim*15/16)
-		if hard {
-			next = max(resolverLimitMin, lim*7/8)
-		}
-		if next == lim || r.limit.CompareAndSwap(lim, next) {
-			break
-		}
-	}
-	parkAfter := int32(32)
-	if hard {
-		parkAfter = 16
-	}
-	if r.errors.Add(1) >= parkAfter {
-		r.downTill.Store(time.Now().Add(10 * time.Second).UnixNano())
-		r.errors.Store(0)
-	}
-}
-
-func (r *resolverState) hasSlot() bool {
-	return r.healthy() && r.inflight.Load() < max(resolverLimitMin, r.limit.Load())
-}
-
-type outEntry struct {
-	t time.Time
-	r *resolverState
 }
 
 type generation struct {
@@ -395,18 +246,6 @@ type generation struct {
 
 	inflightPolls atomic.Int32
 	lastActivity  atomic.Int64 // unix nano of last data frame either way
-
-	// fix31 async pipeline state.
-	window  int
-	sockets []net.PacketConn
-	tokens  chan struct{}
-	sockRR  atomic.Uint32
-	outMu   sync.Mutex
-	outFIFO []outEntry // FIFO-matched to responses (approx RTT)
-	outHead int
-
-	lastResponse atomic.Int64 // unix nano, async stall detection
-	creditGauge  atomic.Int32 // sendLoop poll credit, for stats log
 
 	pconn   *packetConn
 	kcp     *kcp.UDPSession
@@ -464,12 +303,7 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 	}
 	s := &Session{cfg: cfg, codec: codec}
 	for _, r := range cfg.Resolvers {
-		rs := &resolverState{addr: r}
-		rs.limit.Store(resolverLimitInit)
-		if ua, err := net.ResolveUDPAddr("udp", r); err == nil {
-			rs.udpAddr = ua
-		}
-		s.resolvers = append(s.resolvers, rs)
+		s.resolvers = append(s.resolvers, &resolverState{addr: r})
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	gen, err := s.hello(ctx)
@@ -484,40 +318,19 @@ func Dial(ctx context.Context, cfg Config) (*Session, error) {
 
 func (s *Session) install(gen *generation) {
 	s.gen.Store(gen)
-	if s.cfg.Async {
-		for _, sock := range gen.sockets {
-			gen.wg.Add(1)
-			go s.recvLoop(gen, sock)
-		}
+	dataJobs := make(chan queryJob, s.cfg.Workers*2)
+	pollJobs := make(chan queryJob, s.cfg.Workers*2)
+	gen.wg.Add(1)
+	go s.dispatch(gen, dataJobs, pollJobs)
+	gen.wg.Add(1)
+	go s.reorderFlusher(gen)
+	for i := 0; i < s.cfg.Workers; i++ {
 		gen.wg.Add(1)
-		go s.sendLoop(gen)
-		gen.wg.Add(1)
-		go s.reorderFlusher(gen)
-		// Seed the token clock so the first download ramps fast.
-		gen.lastResponse.Store(time.Now().UnixNano())
-		for i := 0; i < 16; i++ {
-			gen.tokens <- struct{}{}
-		}
-	} else {
-		dataJobs := make(chan queryJob, s.cfg.Workers*2)
-		pollJobs := make(chan queryJob, s.cfg.Workers*2)
-		gen.wg.Add(1)
-		go s.dispatch(gen, dataJobs, pollJobs)
-		gen.wg.Add(1)
-		go s.reorderFlusher(gen)
-		for i := 0; i < s.cfg.Workers; i++ {
-			gen.wg.Add(1)
-			go s.worker(gen, dataJobs, pollJobs)
-		}
+		go s.worker(gen, dataJobs, pollJobs)
 	}
-	if s.cfg.Logger != nil {
-		gen.wg.Add(1)
-		go s.statsLoop(gen)
-	}
-	s.logf("taptapdns: session %d up via %s record=%s method=%s upMTU=%d downMTU=%d fec=%d:%d workers=%d window=%d async=%v balanced=%v",
+	s.logf("taptapdns: session %d up via %s record=%s method=%s upMTU=%d downMTU=%d fec=%d:%d workers=%d",
 		gen.id, s.resolvers[s.primary.Load()].addr, dnsx.RecordTypeName(s.cfg.RecordType),
-		crypto.MethodName(s.cfg.Method), gen.upMTU, gen.downMTU, gen.fecData, gen.fecPar, s.cfg.Workers,
-		gen.window, s.cfg.Async, s.cfg.ResolverMode == ResolverBalanced)
+		crypto.MethodName(s.cfg.Method), gen.upMTU, gen.downMTU, gen.fecData, gen.fecPar, s.cfg.Workers)
 }
 
 func (s *Session) monitor() {
@@ -581,26 +394,19 @@ func (s *Session) hello(ctx context.Context) (*generation, error) {
 	sessionID := randUint16()
 	nonce := randUint32()
 	hello := wire.Hello{
-		Nonce:     nonce,
-		DownMTU:   uint16(s.cfg.DownMTU),
-		FECData:   byte(s.cfg.FECData),
-		FECPar:    byte(s.cfg.FECParity),
-		Workers:   byte(min(s.cfg.Workers, 255)),
-		Record:    s.cfg.RecordType,
-		Window:    uint16(min(s.cfg.Window, 65535)),
-		Workers16: uint16(min(s.cfg.Workers, 65535)),
-		EDNS:      s.cfg.EDNSSize,
+		Nonce:   nonce,
+		DownMTU: uint16(s.cfg.DownMTU),
+		FECData: byte(s.cfg.FECData),
+		FECPar:  byte(s.cfg.FECParity),
+		Workers: byte(min(s.cfg.Workers, 255)),
+		Record:  s.cfg.RecordType,
 	}
-	buildHelloQuery := func(h wire.Hello) ([]byte, error) {
-		frame := wire.Frame{Session: sessionID, Flags: wire.FlagHello, Seq: 0, Payload: h.Marshal()}
-		ciphertext, err := s.codec.Encrypt(frame.Marshal())
-		if err != nil {
-			return nil, err
-		}
-		query, _, err := dnsx.BuildQuery(s.cfg.Domain, ciphertext, s.cfg.RecordType, s.cfg.EDNSSize)
-		return query, err
+	frame := wire.Frame{Session: sessionID, Flags: wire.FlagHello, Seq: 0, Payload: hello.Marshal()}
+	ciphertext, err := s.codec.Encrypt(frame.Marshal())
+	if err != nil {
+		return nil, err
 	}
-	query, err := buildHelloQuery(hello)
+	query, _, err := dnsx.BuildQuery(s.cfg.Domain, ciphertext, s.cfg.RecordType, s.cfg.EDNSSize)
 	if err != nil {
 		return nil, err
 	}
@@ -612,15 +418,6 @@ func (s *Session) hello(ctx context.Context) (*generation, error) {
 	}
 	var lastErr error
 	for round := 0; ; round++ {
-		if round == 3 && hello.Window > 0 {
-			// A pre-fix31 server refuses the v2 hello outright;
-			// fall back to the v1 shape (window stays server-side).
-			s.logf("taptapdns: hello v2 unanswered, falling back to v1 hello")
-			hello.Window, hello.Workers16, hello.EDNS = 0, 0, 0
-			if q, err := buildHelloQuery(hello); err == nil {
-				query = q
-			}
-		}
 		results := make(chan result, len(s.resolvers))
 		for i, r := range s.resolvers {
 			go func(i int, r *resolverState) {
@@ -660,42 +457,6 @@ func (s *Session) hello(ctx context.Context) (*generation, error) {
 		if winner != nil {
 			s.primary.Store(int32(winner.resolver))
 			s.resolvers[winner.resolver].ok(winner.rtt)
-			// fix32 P3: give the other resolvers a grace window
-			// (1.5x winner RTT, floored) to prove they are alive
-			// before balanced mode feeds them. A resolver that
-			// never answered hello may be blackholing; park it
-			// 60s instead of letting it eat balanced queries.
-			answered := map[int]bool{winner.resolver: true}
-			grace := winner.rtt * 3 / 2
-			if grace < 300*time.Millisecond {
-				grace = 300 * time.Millisecond
-			}
-			if grace > 2*time.Second {
-				grace = 2 * time.Second
-			}
-			deadline := time.NewTimer(grace)
-		graceWait:
-			for len(answered) < len(s.resolvers) {
-				select {
-				case res := <-results:
-					if res.rtt >= 0 {
-						answered[res.resolver] = true
-						s.resolvers[res.resolver].ok(res.rtt)
-					}
-				case <-deadline.C:
-					break graceWait
-				case <-ctx.Done():
-					deadline.Stop()
-					return nil, ctx.Err()
-				}
-			}
-			deadline.Stop()
-			for i, r := range s.resolvers {
-				if !answered[i] {
-					r.downTill.Store(time.Now().Add(60 * time.Second).UnixNano())
-					s.logf("taptapdns: resolver %s silent at hello, parked 60s", r.addr)
-				}
-			}
 			return s.newGeneration(sessionID, nonce, winner.ack)
 		}
 		lastErr = errors.New("no resolver answered hello")
@@ -733,24 +494,6 @@ func (s *Session) newGeneration(sessionID uint16, nonce uint32, ack wire.HelloAc
 	gen.ctx, gen.cancel = context.WithCancel(s.ctx)
 	gen.lastActivity.Store(time.Now().UnixNano())
 	gen.pconn = &packetConn{gen: gen, sess: s, closed: make(chan struct{})}
-	gen.window = s.cfg.Window
-	if ack.Window > 0 {
-		gen.window = int(ack.Window)
-	}
-	if s.cfg.Async {
-		gen.tokens = make(chan struct{}, s.cfg.Burst)
-		for i := 0; i < s.cfg.Sockets; i++ {
-			sock, err := s.listenUDP()
-			if err != nil {
-				for _, sk := range gen.sockets {
-					sk.Close()
-				}
-				gen.cancel()
-				return nil, err
-			}
-			gen.sockets = append(gen.sockets, sock)
-		}
-	}
 
 	kcpConn, err := kcp.NewConn4(uint32(sessionID), dummyAddr{}, nil, fecData, fecPar, false, gen.pconn)
 	if err != nil {
@@ -760,7 +503,7 @@ func (s *Session) newGeneration(sessionID uint16, nonce uint32, ack wire.HelloAc
 	kcpConn.SetMtu(kcpMTU)
 	// Upload segments are ~9x smaller than download segments, so the
 	// send window needs many more packets for the same byte BDP.
-	kcpConn.SetWindowSize(max(1024, gen.window), gen.window)
+	kcpConn.SetWindowSize(max(1024, s.cfg.Window), s.cfg.Window)
 	kcpConn.SetNoDelay(s.cfg.KCPNoDelay, s.cfg.KCPInterval, s.cfg.KCPResend, 1)
 	kcpConn.SetACKNoDelay(s.cfg.ACKNoDelay)
 	kcpConn.SetStreamMode(true)
@@ -794,10 +537,7 @@ func (s *Session) exchange(ctx context.Context, r *resolverState, query []byte, 
 	return s.exchangeOn(ctx, sock, r, query, timeout)
 }
 
-func (s *Session) listenUDP() (net.PacketConn, error) {
-	if s.cfg.DialPacketConn != nil {
-		return s.cfg.DialPacketConn()
-	}
+func (s *Session) listenUDP() (*net.UDPConn, error) {
 	// Bind udp4 when all resolvers are IPv4: an unbound "udp" socket
 	// may land on IPv6 and fail to reach IPv4 resolvers on some
 	// systems (observed: sendto operation not permitted).
@@ -833,14 +573,10 @@ func (s *Session) listenUDP() (net.PacketConn, error) {
 
 // exchangeOn sends query (rewriting its DNS ID) via resolver r on sock
 // and waits for the response with the same ID.
-func (s *Session) exchangeOn(ctx context.Context, sock net.PacketConn, r *resolverState, query []byte, timeout time.Duration) (wire.Frame, error) {
-	raddr := r.udpAddr
-	if raddr == nil {
-		var err error
-		raddr, err = net.ResolveUDPAddr("udp", r.addr)
-		if err != nil {
-			return wire.Frame{}, err
-		}
+func (s *Session) exchangeOn(ctx context.Context, sock *net.UDPConn, r *resolverState, query []byte, timeout time.Duration) (wire.Frame, error) {
+	raddr, err := net.ResolveUDPAddr("udp", r.addr)
+	if err != nil {
+		return wire.Frame{}, err
 	}
 	q := append([]byte(nil), query...)
 	id := uint16(s.rrCounter.Add(1) * 2654435761 >> 16)
@@ -848,7 +584,7 @@ func (s *Session) exchangeOn(ctx context.Context, sock net.PacketConn, r *resolv
 		id = 1
 	}
 	binary.BigEndian.PutUint16(q[0:2], id)
-	if _, err := sock.WriteTo(q, raddr); err != nil {
+	if _, err := sock.WriteToUDP(q, raddr); err != nil {
 		return wire.Frame{}, err
 	}
 	s.stats.queries.Add(1)
@@ -856,7 +592,7 @@ func (s *Session) exchangeOn(ctx context.Context, sock net.PacketConn, r *resolv
 	buf := make([]byte, 4096)
 	for {
 		sock.SetReadDeadline(deadline)
-		n, _, err := sock.ReadFrom(buf)
+		n, _, err := sock.ReadFromUDP(buf)
 		if err != nil {
 			return wire.Frame{}, err
 		}
@@ -875,66 +611,14 @@ func (s *Session) exchangeOn(ctx context.Context, sock net.PacketConn, r *resolv
 	}
 }
 
-// pickResolverSlot returns a resolver with AIMD slot available, or
-// nil when every resolver is at its limit / parked (polls wait;
-// data queries use pickResolver and may exceed the limit).
-func (s *Session) pickResolverSlot() *resolverState {
-	start := int(s.rrCounter.Add(1))
-	// fix32 P3: in balanced mode only use resolvers whose RTT
-	// EMA is within 1.3x of the best (+10ms); a much slower
-	// resolver mostly adds reorder. A resolver with no success
-	// for 30s may probe with one query (inflight 0) so a stale
-	// EMA cannot exclude it forever.
-	var bestEMA int64
-	if s.cfg.ResolverMode == ResolverBalanced {
-		for _, r := range s.resolvers {
-			if r.healthy() {
-				if ema := r.rttEMA.Load(); ema > 0 && (bestEMA == 0 || ema < bestEMA) {
-					bestEMA = ema
-				}
-			}
-		}
-	}
-	var best *resolverState
-	bestLoad := float64(1 << 30)
-	for i := 0; i < len(s.resolvers); i++ {
-		r := s.resolvers[(start+i)%len(s.resolvers)]
-		if !r.hasSlot() {
-			continue
-		}
-		if bestEMA > 0 {
-			if ema := r.rttEMA.Load(); ema > bestEMA*13/10+int64(10*time.Millisecond) {
-				probe := r.inflight.Load() == 0 &&
-					time.Since(time.Unix(0, r.lastOk.Load())) > 30*time.Second
-				if !probe {
-					continue
-				}
-			}
-		}
-		load := float64(r.inflight.Load()) / float64(max(resolverLimitMin, r.limit.Load()))
-		if load < bestLoad {
-			best, bestLoad = r, load
-		}
-	}
-	return best
-}
-
 func (s *Session) pickResolver() *resolverState {
 	if s.cfg.ResolverMode == ResolverBalanced {
-		if r := s.pickResolverSlot(); r != nil {
-			return r
-		}
 		start := int(s.rrCounter.Add(1))
-		var best *resolverState
-		bestInflight := int32(1 << 30)
 		for i := 0; i < len(s.resolvers); i++ {
 			r := s.resolvers[(start+i)%len(s.resolvers)]
-			if r.healthy() && r.inflight.Load() < bestInflight {
-				best, bestInflight = r, r.inflight.Load()
+			if r.healthy() {
+				return r
 			}
-		}
-		if best != nil {
-			return best
 		}
 		return s.resolvers[start%len(s.resolvers)]
 	}
@@ -1116,363 +800,6 @@ func (s *Session) worker(gen *generation, dataJobs, pollJobs <-chan queryJob) {
 	}
 }
 
-// ---- fix31 async pipeline ----
-//
-// The fix30 client ran 256 synchronous workers: each query slot was
-// locked for a full resolver round trip (~120 ms on XL), dispatch
-// chose data XOR poll, polls were capped at workers/2, and the
-// dispatcher slept 3 ms at the cap. DNSTT and MasterDnsVPN instead
-// fire queries asynchronously and let responses clock new queries.
-// This pipeline mirrors that: sendLoop never waits for a response,
-// recvLoops decrypt/dedup and feed KCP directly (no DNS-ID
-// matching — the encrypted frame seq is the identity), each data
-// response enqueues PollMult poll tokens, ACK/data queries go out
-// immediately on top of the token clock, and a lost query only
-// loses its token.
-
-func (g *generation) inflight() int {
-	g.outMu.Lock()
-	defer g.outMu.Unlock()
-	return len(g.outFIFO) - g.outHead
-}
-
-func (g *generation) outPush(r *resolverState) {
-	r.inflight.Add(1)
-	g.outMu.Lock()
-	g.outFIFO = append(g.outFIFO, outEntry{t: time.Now(), r: r})
-	g.outMu.Unlock()
-}
-
-// outPop FIFO-matches one response to the oldest outstanding query
-// and returns it (approximate RTT / resolver attribution).
-func (g *generation) outPop() (outEntry, bool) {
-	g.outMu.Lock()
-	defer g.outMu.Unlock()
-	if g.outHead >= len(g.outFIFO) {
-		return outEntry{}, false
-	}
-	e := g.outFIFO[g.outHead]
-	g.outHead++
-	if g.outHead > 4096 && g.outHead*2 >= len(g.outFIFO) {
-		g.outFIFO = append([]outEntry(nil), g.outFIFO[g.outHead:]...)
-		g.outHead = 0
-	}
-	return e, true
-}
-
-// outExpire drops queries older than timeout (assumed lost),
-// penalizing their resolvers, and returns how many expired.
-func (g *generation) outExpire(timeout time.Duration) int {
-	cutoff := time.Now().Add(-timeout)
-	g.outMu.Lock()
-	var expired []outEntry
-	for g.outHead < len(g.outFIFO) && g.outFIFO[g.outHead].t.Before(cutoff) {
-		expired = append(expired, g.outFIFO[g.outHead])
-		g.outHead++
-	}
-	if g.outHead > 4096 && g.outHead*2 >= len(g.outFIFO) {
-		g.outFIFO = append([]outEntry(nil), g.outFIFO[g.outHead:]...)
-		g.outHead = 0
-	}
-	g.outMu.Unlock()
-	for _, e := range expired {
-		if e.r != nil {
-			e.r.inflight.Add(-1)
-			e.r.aimdFail(false)
-		}
-	}
-	return len(expired)
-}
-
-// sendFrame encrypts and fires one frame (Dup copies to distinct
-// resolvers). It never waits for a response. Poll frames need an
-// AIMD slot on some resolver; false means every resolver is at its
-// limit or parked and the caller should keep its token and wait.
-// Data/ACK frames always go out (least-loaded resolver).
-func (s *Session) sendFrame(gen *generation, flags byte, payload []byte) bool {
-	if flags == wire.FlagPoll && s.pickResolverSlot() == nil {
-		return false
-	}
-	frame := wire.Frame{Session: gen.id, Flags: flags, Seq: uint16(gen.seq.Add(1)), Payload: payload}
-	ciphertext, err := s.codec.Encrypt(frame.Marshal())
-	if err != nil {
-		return true
-	}
-	query, _, err := dnsx.BuildQuery(s.cfg.Domain, ciphertext, s.cfg.RecordType, s.cfg.EDNSSize)
-	if err != nil {
-		s.logf("taptapdns: build query: %v", err)
-		return true
-	}
-	used := make(map[*resolverState]bool, s.cfg.Dup)
-	for i := 0; i < s.cfg.Dup; i++ {
-		resolver := s.pickResolver()
-		if used[resolver] && len(s.resolvers) > 1 {
-			// Next healthy resolver instead of a same-path copy.
-			for _, r := range s.resolvers {
-				if !used[r] && r.healthy() {
-					resolver = r
-					break
-				}
-			}
-		}
-		used[resolver] = true
-		sock := gen.sockets[int(gen.sockRR.Add(1))%len(gen.sockets)]
-		q := query
-		if i > 0 {
-			q = append([]byte(nil), query...)
-			binary.BigEndian.PutUint16(q[0:2], uint16(s.rrCounter.Add(1)*2654435761>>16))
-		}
-		if _, err := sock.WriteTo(q, resolver.udpAddr); err != nil {
-			s.stats.qerrors.Add(1)
-			resolver.aimdFail(true)
-			continue
-		}
-		s.stats.queries.Add(1)
-		gen.outPush(resolver)
-	}
-	return true
-}
-
-// sendData bundles first + whatever else is queued and fires it.
-func (s *Session) sendData(gen *generation, first []byte) {
-	packets := [][]byte{first}
-	size := wire.BundleSize(len(first))
-drain:
-	for size < gen.upBudget {
-		select {
-		case pkt := <-gen.upQueue:
-			if size+wire.BundleSize(len(pkt)) > gen.upBudget {
-				select {
-				case gen.upQueue <- pkt:
-				default:
-					s.stats.dropUp.Add(1)
-				}
-				break drain
-			}
-			packets = append(packets, pkt)
-			size += wire.BundleSize(len(pkt))
-		default:
-			break drain
-		}
-	}
-	payload, _ := wire.PackBundle(packets, gen.upBudget)
-	gen.lastActivity.Store(time.Now().UnixNano())
-	s.stats.dataUp.Add(1)
-	s.sendFrame(gen, wire.FlagData, payload)
-}
-
-func (s *Session) sendLoop(gen *generation) {
-	defer gen.wg.Done()
-	defer func() {
-		for _, sock := range gen.sockets {
-			sock.Close()
-		}
-	}()
-	credit := 0
-	lastExpire := time.Now()
-	var lastSeed, lastIdlePoll time.Time
-	// fix32 P4: outstanding expiry = clamp(3x slowest resolver
-	// srtt, 1.5s, 4s). Fixed 1.5s judged healthy responses lost
-	// when loaded RTT passed it (fix30 loaded ping 1.9s).
-	expireAfter := func() time.Duration {
-		var srtt int64
-		for _, r := range s.resolvers {
-			if ema := r.rttEMA.Load(); ema > srtt {
-				srtt = ema
-			}
-		}
-		d := 3 * time.Duration(srtt)
-		if d < 1500*time.Millisecond {
-			d = 1500 * time.Millisecond
-		}
-		if d > 4*time.Second {
-			d = 4 * time.Second
-		}
-		return d
-	}
-	// fix32 P2: expired queries return their poll token while
-	// the session is active, so loss cannot extinguish the
-	// poll population (the fix31 collapse).
-	expire := func() {
-		if n := gen.outExpire(expireAfter()); n > 0 {
-			s.stats.timeouts.Add(uint64(n))
-			if gen.active(2 * time.Second) {
-				credit = min(s.cfg.Burst, credit+n)
-			}
-		}
-	}
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		if gen.ctx.Err() != nil {
-			return
-		}
-		gen.creditGauge.Store(int32(credit))
-		if time.Since(lastExpire) > 20*time.Millisecond {
-			lastExpire = time.Now()
-			expire()
-		}
-		// Drain tokens into local credit; credit+tokens together
-		// never exceed Burst (seeds below respect the same cap).
-	drainTokens:
-		for credit < s.cfg.Burst {
-			select {
-			case <-gen.tokens:
-				credit++
-			default:
-				break drainTokens
-			}
-		}
-		// ACK/data first, always, on top of the token clock. At
-		// the global inflight cap, coalesce briefly so ACKs
-		// bundle into fewer queries, then send regardless:
-		// data must not wait for poll slots.
-		select {
-		case first := <-gen.upQueue:
-			if !gen.active(2 * time.Second) {
-				credit = min(s.cfg.Burst, credit+16) // idle->active ramp
-			}
-			if gen.inflight() >= s.cfg.Workers {
-				select {
-				case <-time.After(2 * time.Millisecond):
-				case <-gen.ctx.Done():
-					return
-				}
-			}
-			s.sendData(gen, first)
-			continue
-		default:
-		}
-		maxPolls := s.cfg.Workers
-		if s.cfg.MaxPolls > 0 {
-			maxPolls = s.cfg.MaxPolls
-		}
-		if credit > 0 && len(gen.upQueue) == 0 && gen.inflight() < maxPolls && gen.inflight() < s.cfg.Workers {
-			if s.sendFrame(gen, wire.FlagPoll, nil) {
-				credit--
-				continue
-			}
-			// Every resolver at its AIMD limit / parked: keep
-			// the token and wait for a response instead of
-			// flooding the fastest resolver.
-			select {
-			case <-time.After(3 * time.Millisecond):
-			case <-gen.ctx.Done():
-				return
-			}
-			continue
-		}
-		// Wait for work: up packet, token, or the maintenance tick.
-		select {
-		case first := <-gen.upQueue:
-			if !gen.active(2 * time.Second) {
-				credit = min(s.cfg.Burst, credit+16)
-			}
-			s.sendData(gen, first)
-		case <-gen.tokens:
-			credit = min(s.cfg.Burst, credit+1)
-		case <-tick.C:
-			expire()
-			inflight := gen.inflight()
-			now := time.Now()
-			switch {
-			case !gen.active(2*time.Second) && inflight < 2 &&
-				now.Sub(lastIdlePoll) > 200*time.Millisecond:
-				// Idle: keep 2 long-polls parked at the server
-				// so the first down byte returns immediately.
-				// Rate-limited: per-tick refill at low RTT was
-				// a 100+ qps pong flood (live retest).
-				if s.sendFrame(gen, wire.FlagPoll, nil) {
-					lastIdlePoll = now
-				}
-			case gen.active(2*time.Second) && inflight == 0 && credit == 0 &&
-				now.Sub(lastSeed) > 300*time.Millisecond &&
-				now.UnixNano()-gen.lastResponse.Load() > int64(300*time.Millisecond):
-				// Stall breaker: data was flowing, every token
-				// died with lost queries; re-seed the clock.
-				// Spaced + response-gated: the old per-tick
-				// +16 at low RTT self-sustained a pong flood
-				// that starved data (live retest).
-				lastSeed = now
-				credit = min(s.cfg.Burst, credit+8)
-			}
-		case <-gen.ctx.Done():
-			return
-		}
-	}
-}
-
-func (s *Session) recvLoop(gen *generation, sock net.PacketConn) {
-	defer gen.wg.Done()
-	buf := make([]byte, 4096)
-	for {
-		n, src, err := sock.ReadFrom(buf)
-		if err != nil {
-			if gen.ctx.Err() != nil {
-				return
-			}
-			s.stats.qerrors.Add(1)
-			continue
-		}
-		_, rcode, ciphertext, err := dnsx.ParseResponse(buf[:n])
-		if err != nil {
-			continue
-		}
-		entry, _ := gen.outPop()
-		gen.lastResponse.Store(time.Now().UnixNano())
-		// Attribute to the answering resolver by source address;
-		// FIFO entry is only an approximation under reorder.
-		var srcResolver *resolverState
-		if src != nil {
-			for _, r := range s.resolvers {
-				if r.udpAddr != nil && r.udpAddr.String() == src.String() {
-					srcResolver = r
-					break
-				}
-			}
-		}
-		if srcResolver == nil {
-			srcResolver = entry.r
-		}
-		if rcode != 0 || ciphertext == nil {
-			// Rate-limit / SERVFAIL: no token back, AIMD cut on
-			// that resolver so the clock slows instead of
-			// hammering a resolver that is shedding us.
-			s.stats.qerrors.Add(1)
-			if srcResolver != nil {
-				srcResolver.inflight.Add(-1)
-				srcResolver.aimdFail(true)
-			}
-			// fix32 P2: an rcode-shed query also returns its
-			// poll token; AIMD, not token death, paces us.
-			if gen.tokens != nil && gen.active(2*time.Second) {
-				select {
-				case gen.tokens <- struct{}{}:
-				default:
-				}
-			}
-			continue
-		}
-		plain, err := s.codec.Decrypt(ciphertext)
-		if err != nil {
-			continue // not ours / corrupted; dedup+KCP never see it
-		}
-		resp, err := wire.Parse(plain)
-		if err != nil {
-			continue
-		}
-		if srcResolver != nil {
-			srcResolver.inflight.Add(-1)
-			srcResolver.aimdOK()
-			if !entry.t.IsZero() {
-				srcResolver.ok(time.Since(entry.t))
-			}
-		}
-		s.stats.responses.Add(1)
-		s.handleResponse(gen, resp)
-	}
-}
-
 // handleResponse dedups and resequences response frames before
 // feeding KCP. Parallel queries through a resolver return noticeably
 // out of order (~20% late arrivals measured via 1.1.1.1); feeding
@@ -1497,19 +824,6 @@ func (s *Session) handleResponse(gen *generation, resp wire.Frame) {
 	defer gen.reorderMu.Unlock()
 	if gen.dedup.Seen(resp.Seq) {
 		s.stats.dups.Add(1)
-		return
-	}
-	if s.cfg.ReorderHoldMs <= 0 {
-		// fix31 default: dedup only. The resequencer's 10 ms gap
-		// hold taxed every reorder burst (61% of up frames arrived
-		// reordered on XL) while KCP already tolerates reorder;
-		// DNSTT/MasterDnsVPN feed their reliability layer directly.
-		if gen.seqInit && resp.Seq != gen.nextSeq {
-			s.stats.reordered.Add(1)
-		}
-		gen.seqInit = true
-		gen.nextSeq = resp.Seq + 1
-		s.deliverResponse(gen, resp)
 		return
 	}
 	if !gen.seqInit {
@@ -1582,63 +896,13 @@ func (s *Session) reorderFlusher(gen *generation) {
 
 func (s *Session) deliverResponse(gen *generation, resp wire.Frame) {
 	if resp.Flags&wire.FlagPong != 0 {
-		// fix32 P2 (only together with server P1): a pong now
-		// means a poll was held the full long-poll and still
-		// found no data, so returning one token merely keeps
-		// the poll population alive instead of letting it die
-		// (fix31: pong = no token + BulkHold=0 instant pongs
-		// extinguished the population to 0.13 Mbps on XL).
-		// Population stays bounded by Workers/AIMD/burst.
 		s.stats.pongs.Add(1)
-		// Only while data is flowing: an unconditional pong
-		// token keeps ~100+ polls cycling at long-poll rate
-		// forever (live VPS: 500 qps idle flood, resolver
-		// shedding). Idle population must die to the 2 parked
-		// long-polls; the stall breaker reseeds on activity.
-		if gen.tokens != nil && gen.active(2*time.Second) {
-			select {
-			case gen.tokens <- struct{}{}:
-			default:
-			}
-		}
 		return
 	}
 	if resp.Flags&wire.FlagData != 0 && len(resp.Payload) > 0 {
 		packets, err := wire.UnpackBundle(resp.Payload)
 		if err != nil {
 			return
-		}
-		if gen.tokens != nil {
-			// PUSH bundles clock PollMult new polls; ACK-only
-			// bundles replace their own query (1 token).
-			// KCP header cmd at [4]: 81=PUSH, 82=ACK (FEC
-			// shifts it; then clock as PUSH anyway).
-			tokens := 1
-			// fix32 P2/Q3: PollMult multiplication only while
-			// inflight is below the poll target; at target a
-			// data response merely replaces its own query, so
-			// the population cannot run away to the caps.
-			pollTarget := s.cfg.Workers
-			if s.cfg.MaxPolls > 0 {
-				pollTarget = s.cfg.MaxPolls
-			}
-			if gen.inflight() < pollTarget {
-				if gen.fecPar > 0 {
-					tokens = s.cfg.PollMult
-				}
-				for _, pkt := range packets {
-					if len(pkt) > 4 && pkt[4] == 81 {
-						tokens = s.cfg.PollMult
-						break
-					}
-				}
-			}
-			for i := 0; i < tokens; i++ {
-				select {
-				case gen.tokens <- struct{}{}:
-				default: // burst cap
-				}
-			}
 		}
 		gen.lastActivity.Store(time.Now().UnixNano())
 		s.stats.dataDn.Add(1)
@@ -1806,8 +1070,9 @@ func (s *Session) handleSOCKS(conn net.Conn) {
 // returns the underlying stream. Datagrams on the stream are framed
 // as [length 2B BE][SOCKS5 UDP datagram] in both directions (the
 // same framing handleUDPAssociate uses for a local SOCKS5 listener).
-// The xray-core outbound uses it to carry general UDP without a
-// local UDP socket or a server-side relay.
+// Added in the xray-core vendoring so the outbound handler can carry
+// general UDP without a local UDP socket or a server-side relay;
+// upstream taptapdns exposes UDP only via ServeSOCKS.
 func (s *Session) DialUDP(ctx context.Context) (net.Conn, error) {
 	stream, err := s.openStream(ctx)
 	if err != nil {
@@ -1953,8 +1218,6 @@ func (s *Session) Stats() Stats {
 		st.PrimaryResolver = s.resolvers[idx].addr
 	}
 	if gen := s.gen.Load(); gen != nil {
-		st.Inflight = int64(gen.inflight())
-		st.Window = gen.window
 		st.SessionID = gen.id
 		st.UpMTU = gen.upMTU
 		st.DownMTU = gen.downMTU
@@ -1979,39 +1242,4 @@ func (s *Session) Close() error {
 		}
 	}
 	return nil
-}
-
-// statsLoop logs one counter line every 5s (fix32 P5).
-func (s *Session) statsLoop(gen *generation) {
-	defer gen.wg.Done()
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-gen.ctx.Done():
-			return
-		case <-ticker.C:
-		}
-		st := s.Stats()
-		tokens := 0
-		if gen.tokens != nil {
-			tokens = len(gen.tokens)
-		}
-		var rb strings.Builder
-		for _, r := range s.resolvers {
-			down := time.Until(time.Unix(0, r.downTill.Load()))
-			if down < 0 {
-				down = 0
-			}
-			fmt.Fprintf(&rb, " [%s inflight=%d limit=%d rttEMA=%dms down=%s errors=%d]",
-				r.addr, r.inflight.Load(), r.limit.Load(),
-				r.rttEMA.Load()/int64(time.Millisecond), down.Round(time.Second), r.errors.Load())
-		}
-		s.logf("taptapdns stats queries=%d responses=%d pongs=%d timeouts=%d qerrors=%d dups=%d reordered=%d inflight=%d tokens=%d credit=%d downBytes=%d upBytes=%d kcpRetrans=%d kcpFastRetrans=%d kcpEarlyRetrans=%d kcpLost=%d kcpRepeat=%d resolvers:%s",
-			st.QueriesSent, st.Responses, st.Pongs, st.QueryTimeouts,
-			st.QueryErrors, st.DupResponses, st.Reordered, st.Inflight,
-			tokens, gen.creditGauge.Load(), st.DownBytes, st.UpBytes,
-			st.KCPRetrans, st.KCPFastRetrans, st.KCPEarlyRetrans,
-			st.KCPLost, st.KCPRepeat, rb.String())
-	}
 }
