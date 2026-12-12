@@ -63,10 +63,12 @@ type Config struct {
 	ResolverMode ResolverMode
 	RecordType   uint16 // dnsx.TypeHTTPS (1FT2, default), TypeSVCB (1F), TypeTXT
 
-	Workers int // parallel query workers (default 32; 16 measured ~gate, 32 clear headroom via 1.1.1.1)
+	Workers int // parallel query workers (default 256; pull qps = workers/query-cycle, DNSTT pipelines hundreds of queries in flight)
 
 	// FEC proposal; the server's answer is authoritative (both KCP
-	// ends must agree). Default 10 data : 2 parity. Set FECParity=0
+	// ends must agree). Default 10 data : 0 parity (fix30: parity
+	// measured slower even at 1% loss; KCP retransmit + resequencer
+	// already cover the pull path). Set FECParity>0
 	// (and FECSet) to propose no FEC. Overhead at 10:2 is 20% extra
 	// packets (2 parity per 10 data) in each direction.
 	FECData   int
@@ -74,21 +76,23 @@ type Config struct {
 	FECSet    bool
 
 	UpMTU   int // max KCP packet bytes client->server; 0 = fit query name
-	DownMTU int // requested max KCP packet bytes server->client; 0 = 860
+	DownMTU int // requested max KCP packet bytes server->client; 0 = 905
 
-	Window        int // KCP send/receive window, packets (default 256)
-	KCPNoDelay    int
-	KCPNoDelaySet bool
-	KCPInterval   int // KCP update interval ms (default 10)
-	KCPResend     int // KCP fast-retransmit dup-ACK threshold (default 2; 0 disables fast retransmit)
-	KCPResendSet  bool
-	ACKNoDelay    bool // default true
-	ACKNoDelaySet bool
-	ReorderHoldMs int           // response resequencer gap hold (default 10)
-	QueryTimeout  time.Duration // per-query response wait (default 2s)
-	EDNSSize      uint16        // default 1232
-	BlockQUIC     bool          // drop UDP/443 in SOCKS UDP relay (default true)
-	BlockQUICSet  bool
+	Window            int // KCP send/receive window, packets (default 512)
+	KCPNoDelay        int
+	KCPNoDelaySet     bool
+	KCPInterval       int // KCP update interval ms (default 10)
+	KCPResend         int // KCP fast-retransmit dup-ACK threshold (default 2; 0 disables fast retransmit)
+	KCPResendSet      bool
+	ACKNoDelay        bool // default true
+	ACKNoDelaySet     bool
+	ReorderHoldMs     int           // response resequencer gap hold (default 10)
+	ReorderMaxPending int           // resequencer pending cap before gap skip (default 4096)
+	MaxPolls          int           // max inflight poll queries while active (0 = Workers/2)
+	QueryTimeout      time.Duration // per-query response wait (default 2s)
+	EDNSSize          uint16        // default 1232
+	BlockQUIC         bool          // drop UDP/443 in SOCKS UDP relay (default true)
+	BlockQUICSet      bool
 
 	// Protect, if set, is called with each UDP socket's fd before use
 	// (Android VpnService.protect when embedding in v2rayNG).
@@ -117,16 +121,16 @@ func (c *Config) applyDefaults() error {
 		c.RecordType = dnsx.TypeHTTPS
 	}
 	if c.Workers <= 0 {
-		c.Workers = 32
+		c.Workers = 256
 	}
 	if !c.FECSet && c.FECData == 0 && c.FECParity == 0 {
-		c.FECData, c.FECParity = 10, 2
+		c.FECData, c.FECParity = 10, 0
 	}
 	if c.DownMTU <= 0 {
-		c.DownMTU = 860
+		c.DownMTU = 905
 	}
 	if c.Window <= 0 {
-		c.Window = 256
+		c.Window = 512
 	}
 	if !c.KCPNoDelaySet {
 		c.KCPNoDelay = 1
@@ -142,6 +146,9 @@ func (c *Config) applyDefaults() error {
 	}
 	if c.ReorderHoldMs <= 0 {
 		c.ReorderHoldMs = 10
+	}
+	if c.ReorderMaxPending <= 0 {
+		c.ReorderMaxPending = 4096
 	}
 	if c.QueryTimeout <= 0 {
 		c.QueryTimeout = 2 * time.Second
@@ -480,8 +487,8 @@ func (s *Session) newGeneration(sessionID uint16, nonce uint32, ack wire.HelloAc
 		upBudget: upBudget, upMTU: upMTU, downMTU: int(ack.DownMTU),
 		fecData: fecData, fecPar: fecPar,
 		pending:   make(map[uint16]wire.Frame),
-		upQueue:   make(chan []byte, 8192),
-		downQueue: make(chan []byte, 8192),
+		upQueue:   make(chan []byte, 16384),
+		downQueue: make(chan []byte, 16384),
 		bye:       make(chan struct{}),
 	}
 	gen.ctx, gen.cancel = context.WithCancel(s.ctx)
@@ -507,7 +514,7 @@ func (s *Session) newGeneration(sessionID uint16, nonce uint32, ack wire.HelloAc
 	smuxCfg.Version = 2
 	smuxCfg.KeepAliveInterval = 15 * time.Second
 	smuxCfg.KeepAliveTimeout = 60 * time.Second
-	smuxCfg.MaxReceiveBuffer = 16 << 20
+	smuxCfg.MaxReceiveBuffer = 4 << 20
 	smuxCfg.MaxStreamBuffer = 1 << 20
 	smuxSess, err := smux.Client(kcpConn, smuxCfg)
 	if err != nil {
@@ -696,6 +703,9 @@ func (s *Session) dispatch(gen *generation, dataJobs, pollJobs chan<- queryJob) 
 				// immediately; held polls must not starve the
 				// ACK clock (that was a retransmit storm).
 				maxPolls = int32(max(2, s.cfg.Workers/2))
+				if s.cfg.MaxPolls > 0 {
+					maxPolls = int32(s.cfg.MaxPolls)
+				}
 			}
 			if gen.inflightPolls.Add(1) > maxPolls {
 				gen.inflightPolls.Add(-1)
@@ -797,7 +807,6 @@ func (s *Session) worker(gen *generation, dataJobs, pollJobs <-chan queryJob) {
 // waste. Frames are delivered in server seq order, holding a gap at
 // most reorderHold (or reorderMaxPending frames) before skipping it
 // (a truly lost response must not stall the stream).
-const reorderMaxPending = 64
 
 func (s *Session) reorderHold() time.Duration {
 	return time.Duration(s.cfg.ReorderHoldMs) * time.Millisecond
@@ -841,7 +850,7 @@ func (s *Session) flushReorderLocked(gen *generation, force bool) {
 	for len(gen.pending) > 0 {
 		frame, ok := gen.pending[gen.nextSeq]
 		if !ok {
-			if force || len(gen.pending) > reorderMaxPending ||
+			if force || len(gen.pending) > s.cfg.ReorderMaxPending ||
 				(!gen.gapSince.IsZero() && time.Since(gen.gapSince) > s.reorderHold()) {
 				// Skip the gap to the oldest pending seq.
 				var minSeq uint16
@@ -981,29 +990,6 @@ func (s *Session) DialContext(ctx context.Context, network, addr string) (net.Co
 	return stream, nil
 }
 
-// DialUDP opens a SOCKS5 UDP ASSOCIATE association at the server and
-// returns the underlying stream. Datagrams on the stream are framed
-// as [length 2B BE][SOCKS5 UDP datagram] in both directions (the
-// same framing handleUDPAssociate uses for a local SOCKS5 listener).
-// Added in the xray-core vendoring so the outbound handler can carry
-// general UDP without a local UDP socket or a server-side relay;
-// upstream taptapdns exposes UDP only via ServeSOCKS.
-func (s *Session) DialUDP(ctx context.Context) (net.Conn, error) {
-	stream, err := s.openStream(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		stream.SetDeadline(deadline)
-		defer stream.SetDeadline(time.Time{})
-	}
-	if _, err := socks5.Handshake(stream, socks5.CmdUDPAssociate, "0.0.0.0", 0); err != nil {
-		stream.Close()
-		return nil, err
-	}
-	return stream, nil
-}
-
 func (s *Session) openStream(ctx context.Context) (net.Conn, error) {
 	gen := s.gen.Load()
 	if gen == nil || gen.smux == nil {
@@ -1078,6 +1064,29 @@ func (s *Session) handleSOCKS(conn net.Conn) {
 	default:
 		socks5.WriteReply(conn, socks5.RepCmdNotSupported, nil)
 	}
+}
+
+// DialUDP opens a SOCKS5 UDP ASSOCIATE association at the server and
+// returns the underlying stream. Datagrams on the stream are framed
+// as [length 2B BE][SOCKS5 UDP datagram] in both directions (the
+// same framing handleUDPAssociate uses for a local SOCKS5 listener).
+// Added in the xray-core vendoring so the outbound handler can carry
+// general UDP without a local UDP socket or a server-side relay;
+// upstream taptapdns exposes UDP only via ServeSOCKS.
+func (s *Session) DialUDP(ctx context.Context) (net.Conn, error) {
+	stream, err := s.openStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		stream.SetDeadline(deadline)
+		defer stream.SetDeadline(time.Time{})
+	}
+	if _, err := socks5.Handshake(stream, socks5.CmdUDPAssociate, "0.0.0.0", 0); err != nil {
+		stream.Close()
+		return nil, err
+	}
+	return stream, nil
 }
 
 // handleUDPAssociate relays SOCKS5 UDP datagrams over one smux stream

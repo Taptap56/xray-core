@@ -62,16 +62,16 @@ func TestBuildClientConfigDefaults(t *testing.T) {
 			t.Fatalf("default resolver %d = %q, want %q", i, cfg.Resolvers[i], want)
 		}
 	}
-	if cfg.Workers != 32 || cfg.FECData != 10 || cfg.FECParity != 2 || !cfg.FECSet ||
-		cfg.Window != 256 || cfg.KCPInterval != 10 || cfg.KCPResend != 2 ||
-		cfg.DownMTU != 860 || cfg.ReorderHoldMs != 10 ||
+	if cfg.Workers != 256 || cfg.FECData != 10 || cfg.FECParity != 0 || !cfg.FECSet ||
+		cfg.Window != 512 || cfg.KCPInterval != 10 || cfg.KCPResend != 2 ||
+		cfg.DownMTU != 905 || cfg.ReorderHoldMs != 10 || cfg.ReorderMaxPending != 4096 ||
 		cfg.ResolverMode != tdclient.ResolverSticky || !cfg.BlockQUIC {
 		t.Fatalf("unexpected engine defaults: %s", tuningSummary(cfg))
 	}
 	if cfg.Protect != nil {
 		t.Fatal("Protect must stay nil (app bypasses TUN)")
 	}
-	if !strings.Contains(tuningSummary(cfg), "workers=32 fec=10:2") {
+	if !strings.Contains(tuningSummary(cfg), "workers=256 fec=10:0") {
 		t.Fatalf("summary = %q", tuningSummary(cfg))
 	}
 
@@ -116,8 +116,8 @@ func TestTuningClampsAndIgnoresGarbage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Workers != 128 { // workers=abc ignored, earlier clamp stands
-		t.Fatalf("workers = %d, want 128 (clamped, garbage ignored)", cfg.Workers)
+	if cfg.Workers != 512 { // workers=abc ignored, earlier clamp stands
+		t.Fatalf("workers = %d, want 512 (clamped, garbage ignored)", cfg.Workers)
 	}
 	if cfg.FECData != 1 || cfg.FECParity != 64 || cfg.Window != 16 ||
 		cfg.KCPInterval != 1 || cfg.KCPResend != 10 || cfg.DownMTU != 1232 ||
@@ -144,8 +144,8 @@ func TestTuningOldMasterDnsString(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Workers != 32 || cfg.FECData != 10 || cfg.FECParity != 2 ||
-		cfg.Window != 256 || cfg.DownMTU != 860 || !cfg.BlockQUIC {
+	if cfg.Workers != 256 || cfg.FECData != 10 || cfg.FECParity != 0 ||
+		cfg.Window != 512 || cfg.DownMTU != 905 || !cfg.BlockQUIC {
 		t.Fatalf("old tuning leaked into config: %s", tuningSummary(cfg))
 	}
 }

@@ -9,19 +9,19 @@ import (
 )
 
 // Per-entry TaptapDNS client tuning: the outbound's "tuning" string
-// is "key=value;key=value", e.g. "workers=32;fecparity=2;window=256".
+// is "key=value;key=value", e.g. "workers=256;fecparity=0;window=1024".
 // Empty means the engine defaults (see buildClientConfig). Values
 // are clamped to the ranges below; unknown keys and unparsable
 // values are ignored, so a typo — or a leftover MasterDnsVPN tuning
 // string from a migrated entry (batch/dup/maxdown/ping/...) — can
 // never stop the tunnel from starting. Note the one overlapping
 // key: "workers" meant 2-8 RX/TX workers in MasterDnsVPN but means
-// parallel DNS query workers here (default 32); a migrated
+// parallel DNS query workers here (default 256); a migrated
 // "workers=6" would run, just slower than default.
 //
 // Keys (range -> client config field):
 //
-//	workers    1-128    Workers (parallel query workers)
+//	workers    1-512    Workers (parallel query workers, default 256)
 //	fecdata    1-128    FECData (proposal; server decides)
 //	fecparity  0-64     FECParity (0 = no FEC)
 //	window     16-8192  Window (KCP window, packets)
@@ -31,6 +31,8 @@ import (
 //	upmtu      50-500   UpMTU (cap only; larger than the query-name
 //	                    budget is ignored by the engine)
 //	hold       1-200    ReorderHoldMs (response resequencer gap, ms)
+//	pending    16-65536 ReorderMaxPending (resequencer cap, default 4096)
+//	polls      0-512    MaxPolls (inflight polls while active, 0 = workers/2)
 //	balanced   0/1      ResolverMode (0 sticky primary, 1 balanced)
 //	blockquic  0/1      BlockQUIC (drop UDP/443, default 1)
 func applyTuning(cfg *tdclient.Config, tuning string) {
@@ -46,7 +48,7 @@ func applyTuning(cfg *tdclient.Config, tuning string) {
 		}
 		switch key {
 		case "workers":
-			setClampedInt(&cfg.Workers, value, 1, 128)
+			setClampedInt(&cfg.Workers, value, 1, 512)
 		case "fecdata":
 			setClampedInt(&cfg.FECData, value, 1, 128)
 		case "fecparity":
@@ -67,6 +69,10 @@ func applyTuning(cfg *tdclient.Config, tuning string) {
 			setClampedInt(&cfg.UpMTU, value, 50, 500)
 		case "hold":
 			setClampedInt(&cfg.ReorderHoldMs, value, 1, 200)
+		case "pending":
+			setClampedInt(&cfg.ReorderMaxPending, value, 16, 65536)
+		case "polls":
+			setClampedInt(&cfg.MaxPolls, value, 0, 512)
 		case "balanced":
 			var v int
 			if setClampedInt(&v, value, 0, 1) {
@@ -121,9 +127,9 @@ func tuningSummary(cfg tdclient.Config) string {
 		blockquic = 1
 	}
 	return fmt.Sprintf(
-		"workers=%d fec=%d:%d window=%d interval=%d resend=%d downmtu=%d upmtu=%d hold=%d balanced=%d blockquic=%d record=%d",
+		"workers=%d fec=%d:%d window=%d interval=%d resend=%d downmtu=%d upmtu=%d hold=%d pending=%d polls=%d balanced=%d blockquic=%d record=%d",
 		cfg.Workers, cfg.FECData, cfg.FECParity, cfg.Window,
 		cfg.KCPInterval, cfg.KCPResend, cfg.DownMTU, cfg.UpMTU,
-		cfg.ReorderHoldMs, balanced, blockquic, cfg.RecordType,
+		cfg.ReorderHoldMs, cfg.ReorderMaxPending, cfg.MaxPolls, balanced, blockquic, cfg.RecordType,
 	)
 }
