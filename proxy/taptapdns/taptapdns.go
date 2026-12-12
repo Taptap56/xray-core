@@ -179,7 +179,7 @@ func buildClientConfig(config *Config) (tdclient.Config, error) {
 		KCPResendSet:      true,
 		KCPNoDelay:        1,
 		KCPNoDelaySet:     true,
-		ReorderHoldMs:     2,
+		ReorderHoldMs:     5,
 		ReorderHoldSet:    true,
 		ReorderMaxPending: 4096,
 		BlockQUIC:         true,

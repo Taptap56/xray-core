@@ -64,7 +64,7 @@ func TestBuildClientConfigDefaults(t *testing.T) {
 	}
 	if cfg.Workers != 1024 || cfg.FECData != 10 || cfg.FECParity != 0 || !cfg.FECSet ||
 		cfg.Window != 1024 || cfg.KCPInterval != 10 || cfg.KCPResend != 2 ||
-		cfg.DownMTU != 905 || cfg.ReorderHoldMs != 2 || cfg.ReorderMaxPending != 4096 ||
+		cfg.DownMTU != 905 || cfg.ReorderHoldMs != 5 || cfg.ReorderMaxPending != 4096 ||
 		cfg.ResolverMode != tdclient.ResolverBalanced || !cfg.BlockQUIC ||
 		!cfg.Async || cfg.Sockets != 4 || cfg.PollMult != 3 || cfg.Burst != 256 ||
 		cfg.Dup != 1 || cfg.EDNSSize != 1232 {

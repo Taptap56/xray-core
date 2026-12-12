@@ -33,7 +33,7 @@ import (
 //	downmtu    100-1400 DownMTU (requested; server caps honestly)
 //	upmtu      50-500   UpMTU (cap only; larger than the query-name
 //	                    budget is ignored by the engine)
-//	hold       0-200    ReorderHoldMs (resequencer gap, ms; default 2, 0 = dedup only)
+//	hold       0-200    ReorderHoldMs (resequencer gap, ms; default 5, 0 = dedup only)
 //	pending    16-65536 ReorderMaxPending (resequencer cap, default 4096)
 //	polls      0-4096   MaxPolls (inflight polls, 0 = workers)
 //	balanced   0/1      ResolverMode (0 sticky, 1 balanced, default 1)
