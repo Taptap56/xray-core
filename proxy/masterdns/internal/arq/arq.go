@@ -214,6 +214,15 @@ type ARQ struct {
 	firstDataNackSeen map[uint16]time.Time
 	lastDataNackSent  map[uint16]time.Time
 
+	// Kontrol aliran sisi penerima: saat penulis lokal macet, paket tetap disimpan
+	// tapi ACK-nya ditahan supaya pengirim berhenti (sndBuf penuh) tanpa membuang paket.
+	ackDeferred      map[uint16]struct{}
+	ackHighWater     int
+	rxDropBeyond     uint64
+	rxDropFull       uint64
+	ackDeferredTotal uint64
+	lastFlowLogAt    time.Time
+
 	// Concurrency
 	ctx            context.Context
 	cancel         context.CancelFunc
@@ -244,7 +253,9 @@ const (
 const (
 	ioRetryBackoff         = 100 * time.Millisecond
 	ioTransientReadBudget  = 3 * time.Second
-	ioTransientWriteBudget = 3
+	// Konsumen lokal (player/hev/xray) boleh berhenti membaca lama saat buffer penuh;
+	// itu backpressure, bukan error. Dulu 3 => stream ditutup setelah ~2,3 dtk.
+	ioTransientWriteBudget = 240
 )
 
 func classifyIOError(err error) ioErrorClass {
@@ -377,6 +388,8 @@ func NewARQ(streamID uint16, sessionID uint8, enqueuer PacketEnqueuer, localConn
 
 		isVirtual:         cfg.IsVirtual,
 		compressionType:   cfg.CompressionType,
+		ackDeferred:       make(map[uint16]struct{}),
+		ackHighWater:      max(receiveWindowSize/4, 64),
 		firstDataNackSeen: make(map[uint16]time.Time),
 		lastDataNackSent:  make(map[uint16]time.Time),
 
@@ -1584,12 +1597,16 @@ func (a *ARQ) processReceivedData(sn uint16, data []byte) {
 	}
 
 	if int(diff) > a.receiveWindowSize {
+		a.rxDropBeyond++
+		a.noteFlowEventLocked(now, "drop-beyond-window", sn)
 		a.mu.Unlock()
 		return
 	}
 
 	_, exists := a.rcvBuf[sn]
 	if !exists && len(a.rcvBuf) >= a.receiveWindowSize && sn != a.rcvNxt {
+		a.rxDropFull++
+		a.noteFlowEventLocked(now, "drop-rcvbuf-full", sn)
 		a.mu.Unlock()
 		return
 	}
@@ -1597,13 +1614,27 @@ func (a *ARQ) processReceivedData(sn uint16, data []byte) {
 	if !exists {
 		a.rcvBuf[sn] = data
 	}
+
+	// Penulis lokal sedang menulis dan backlog sudah melewati high-water:
+	// simpan paket, tahan ACK (backpressure ke pengirim).
+	deferAck := a.localWritePending && len(a.rcvBuf) > a.ackHighWater
+	if deferAck {
+		if a.ackDeferred == nil {
+			a.ackDeferred = make(map[uint16]struct{})
+		}
+		a.ackDeferred[sn] = struct{}{}
+		a.ackDeferredTotal++
+		a.noteFlowEventLocked(now, "ack-deferred", sn)
+	}
 	a.mu.Unlock()
 
-	a.enqueuer.PushTXPacket(
-		Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_ACK),
-		Enums.PACKET_STREAM_DATA_ACK,
-		sn, 0, 0, 0, 0, nil,
-	)
+	if !deferAck {
+		a.enqueuer.PushTXPacket(
+			Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_ACK),
+			Enums.PACKET_STREAM_DATA_ACK,
+			sn, 0, 0, 0, 0, nil,
+		)
+	}
 
 	if !exists {
 		a.clearSentDataNack(sn)
@@ -1673,7 +1704,9 @@ func (a *ARQ) writeLoop() {
 			}
 			a.localWritePending = len(toWrite) > 0
 			conn := a.localConn
+			ackNow := a.takeDeferredAcksLocked(len(toWrite) == 0)
 			a.mu.Unlock()
+			a.pushDeferredAcks(ackNow)
 
 			if len(toWrite) == 0 {
 				a.mu.Lock()
@@ -2864,4 +2897,47 @@ func (a *ARQ) Close(reason string, opts CloseOptions) {
 	}
 
 	a.emitTerminalPacketWithTTL(Enums.PACKET_STREAM_RST, reason, opts.TTL)
+}
+
+// takeDeferredAcksLocked melepas ACK yang ditahan setelah backlog turun di bawah
+// setengah high-water. Maksimal 256 per putaran agar tidak jadi ledakan query;
+// sisanya dilepas di putaran writeLoop berikutnya (flushSignal).
+func (a *ARQ) takeDeferredAcksLocked(writerIdle bool) []uint16 {
+	// Penulis idle (mis. ada lubang urutan, tak ada yang bisa ditulis): jangan tahan ACK.
+	if len(a.ackDeferred) == 0 || (!writerIdle && len(a.rcvBuf) > a.ackHighWater/2) {
+		return nil
+	}
+	const maxPerRound = 256
+	out := make([]uint16, 0, min(len(a.ackDeferred), maxPerRound))
+	for sn := range a.ackDeferred {
+		out = append(out, sn)
+		delete(a.ackDeferred, sn)
+		if len(out) >= maxPerRound {
+			break
+		}
+	}
+	if len(a.ackDeferred) > 0 {
+		a.signalFlushReady()
+	}
+	return out
+}
+
+func (a *ARQ) pushDeferredAcks(sns []uint16) {
+	for _, sn := range sns {
+		a.enqueuer.PushTXPacket(
+			Enums.DefaultPacketPriority(Enums.PACKET_STREAM_DATA_ACK),
+			Enums.PACKET_STREAM_DATA_ACK,
+			sn, 0, 0, 0, 0, nil,
+		)
+	}
+}
+
+// noteFlowEventLocked: log diagnostik berlimit-laju (maks 1 baris / 2 dtk / stream).
+func (a *ARQ) noteFlowEventLocked(now time.Time, kind string, sn uint16) {
+	if now.Sub(a.lastFlowLogAt) < 2*time.Second {
+		return
+	}
+	a.lastFlowLogAt = now
+	a.logger.Infof("ARQ flow stream=%d %s sn=%d rcvNxt=%d rcvBuf=%d deferred=%d drops(beyond=%d full=%d) deferredTotal=%d",
+		a.streamID, kind, sn, a.rcvNxt, len(a.rcvBuf), len(a.ackDeferred), a.rxDropBeyond, a.rxDropFull, a.ackDeferredTotal)
 }
