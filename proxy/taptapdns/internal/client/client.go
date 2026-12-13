@@ -130,11 +130,11 @@ func (c *Config) applyDefaults() error {
 		c.DownMTU = 905
 	}
 	if c.Window <= 0 {
-		// fix37: 512 -> 1024. Safe now that the client actually
-		// proposes its window in Hello (see client.go hello()) so
-		// the server stops hard-capping the negotiated window at
-		// 512 for what it used to think was a legacy client.
-		c.Window = 1024
+		// fix38: default stays 512 (locked fix36+fix30 combo;
+		// fix37's 1024 was slower on the user's XL path). Hello
+		// proposes this value, so per-entry tuning can raise or
+		// lower it and the server negotiates under its cap.
+		c.Window = 512
 	}
 	if !c.KCPNoDelaySet {
 		c.KCPNoDelay = 1
