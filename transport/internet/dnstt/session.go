@@ -112,11 +112,18 @@ func NewSession(transport net.PacketConn, remote net.Addr, cfg SessionConfig) (*
 	if err != nil {
 		return nil, fmt.Errorf("slowdns: invalid tunnel domain %q: %w", cfg.Domain, err)
 	}
+	// DNSTT client: capacity - clientID(8) - padding prefix(1) -
+	// padding(3) - data length prefix(1). This is the largest KCP
+	// segment one query name can carry, so it caps upload MTU.
+	capacity := dnsNameCapacity(domain) - 8 - 1 - numPadding - 1
 	mtu := cfg.MTU
 	if mtu <= 0 {
-		// DNSTT client: capacity - clientID(8) - padding prefix(1) -
-		// padding(3) - data length prefix(1).
-		mtu = dnsNameCapacity(domain) - 8 - 1 - numPadding - 1
+		mtu = capacity
+		// Tuning mtu=... (upload side): smaller segments only;
+		// anything above capacity is clamped, never breaks upload.
+		if tm := currentTuning().MTU; tm > 0 && tm < mtu {
+			mtu = tm
+		}
 	}
 	if mtu < 80 {
 		return nil, fmt.Errorf("slowdns: domain %q leaves only %d bytes for payload", cfg.Domain, mtu)

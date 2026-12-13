@@ -25,6 +25,13 @@ import (
 //	          window is limited to half of it.
 //	sessions  parallel DNSTT sessions for non-SSH outbounds (1..8,
 //	          default 4).
+//	mtu       one knob for both directions: download = advertised
+//	          EDNS size (like edns, 512..4096), upload = KCP segment
+//	          MTU, capped at what the tunnel domain's DNS name can
+//	          carry (~130 bytes; a bigger value cannot fit a query
+//	          name, so it is clamped there, never breaks upload).
+//	          mtu=1400 is the usual setting. An explicit edns key
+//	          after mtu overrides the download side only.
 //	acknodelay
 //	          1 = ACK every incoming KCP packet immediately instead
 //	          of waiting for the next flush (default 1, v7-fix21);
@@ -40,6 +47,7 @@ type Tuning struct {
 	Queue      int
 	Sessions   int // 0 = caller's default
 	ACKNoDelay int
+	MTU        int // 0 = computed from domain (fix36 behaviour)
 }
 
 // DefaultTuning is the fix18 behaviour plus acknodelay=1 (fix21).
@@ -96,6 +104,9 @@ func SplitTuning(s string) (string, Tuning) {
 			t.Queue = clampInt(n, 1024, 65536)
 		case "sessions":
 			t.Sessions = clampInt(n, 1, MaxSessions)
+		case "mtu":
+			t.MTU = clampInt(n, 80, 4096)
+			t.EDNS = clampInt(n, 512, 4096)
 		case "acknodelay":
 			if n == 0 || n == 1 {
 				t.ACKNoDelay = n
