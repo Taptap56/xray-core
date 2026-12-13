@@ -120,7 +120,7 @@ func TestTuningClampsAndIgnoresGarbage(t *testing.T) {
 		t.Fatalf("workers = %d, want 512 (clamped, garbage ignored)", cfg.Workers)
 	}
 	if cfg.FECData != 1 || cfg.FECParity != 64 || cfg.Window != 16 ||
-		cfg.KCPInterval != 1 || cfg.KCPResend != 10 || cfg.DownMTU != 1232 ||
+		cfg.KCPInterval != 1 || cfg.KCPResend != 10 || cfg.DownMTU != 1400 ||
 		cfg.UpMTU != 50 || cfg.ResolverMode != tdclient.ResolverBalanced ||
 		!cfg.BlockQUIC {
 		t.Fatalf("clamped = %s", tuningSummary(cfg))
@@ -147,5 +147,27 @@ func TestTuningOldMasterDnsString(t *testing.T) {
 	if cfg.Workers != 256 || cfg.FECData != 10 || cfg.FECParity != 0 ||
 		cfg.Window != 512 || cfg.DownMTU != 905 || !cfg.BlockQUIC {
 		t.Fatalf("old tuning leaked into config: %s", tuningSummary(cfg))
+	}
+}
+
+// TestTuningEdnsAckNoDelay (fix41): edns/acknodelay tuning keys;
+// empty tuning keeps fix40 defaults (EDNS 1232, ACKNoDelay on).
+func TestTuningEdnsAckNoDelay(t *testing.T) {
+	cfg, err := buildClientConfig(&Config{Domain: "mdns.example.com", Key: "k", Method: 2})
+	if err != nil { t.Fatal(err) }
+	if cfg.EDNSSize != 1232 || !cfg.ACKNoDelay {
+		t.Fatalf("defaults edns=%d acknodelay=%t, want 1232/true", cfg.EDNSSize, cfg.ACKNoDelay)
+	}
+	cfg, err = buildClientConfig(&Config{Domain: "mdns.example.com", Key: "k", Method: 2,
+		Tuning: "edns=1400;acknodelay=0;downmtu=1400"})
+	if err != nil { t.Fatal(err) }
+	if cfg.EDNSSize != 1400 || cfg.ACKNoDelay || cfg.DownMTU != 1400 {
+		t.Fatalf("tuned = %s", tuningSummary(cfg))
+	}
+	cfg, err = buildClientConfig(&Config{Domain: "mdns.example.com", Key: "k", Method: 2,
+		Tuning: "edns=99999;acknodelay=7"})
+	if err != nil { t.Fatal(err) }
+	if cfg.EDNSSize != 4096 || !cfg.ACKNoDelay {
+		t.Fatalf("clamped = %s", tuningSummary(cfg))
 	}
 }

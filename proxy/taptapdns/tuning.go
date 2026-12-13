@@ -27,7 +27,10 @@ import (
 //	window     16-8192  Window (KCP window, packets)
 //	interval   1-100    KCPInterval (ms)
 //	resend     0-10     KCPResend (0 disables fast retransmit)
-//	downmtu    100-1232 DownMTU (requested; server caps)
+//	downmtu    100-1400 DownMTU (requested; server caps by EDNS)
+//	edns       512-4096 EDNSSize (advertised UDP size, default 1232;
+//	                    server fix30 caps responses at 1400)
+//	acknodelay 0/1      ACKNoDelay (default 1, same as fix40)
 //	upmtu      50-500   UpMTU (cap only; larger than the query-name
 //	                    budget is ignored by the engine)
 //	hold       1-200    ReorderHoldMs (response resequencer gap, ms)
@@ -64,7 +67,7 @@ func applyTuning(cfg *tdclient.Config, tuning string) {
 				cfg.KCPResendSet = true
 			}
 		case "downmtu":
-			setClampedInt(&cfg.DownMTU, value, 100, 1232)
+			setClampedInt(&cfg.DownMTU, value, 100, 1400)
 		case "upmtu":
 			setClampedInt(&cfg.UpMTU, value, 50, 500)
 		case "hold":
@@ -81,6 +84,17 @@ func applyTuning(cfg *tdclient.Config, tuning string) {
 				} else {
 					cfg.ResolverMode = tdclient.ResolverSticky
 				}
+			}
+		case "edns":
+			var v int
+			if setClampedInt(&v, value, 512, 4096) {
+				cfg.EDNSSize = uint16(v)
+			}
+		case "acknodelay":
+			var v int
+			if setClampedInt(&v, value, 0, 1) {
+				cfg.ACKNoDelay = v == 1
+				cfg.ACKNoDelaySet = true
 			}
 		case "blockquic":
 			var v int
@@ -126,10 +140,14 @@ func tuningSummary(cfg tdclient.Config) string {
 	if cfg.BlockQUIC {
 		blockquic = 1
 	}
+	acknodelay := 0
+	if cfg.ACKNoDelay {
+		acknodelay = 1
+	}
 	return fmt.Sprintf(
-		"workers=%d fec=%d:%d window=%d interval=%d resend=%d downmtu=%d upmtu=%d hold=%d pending=%d polls=%d balanced=%d blockquic=%d record=%d",
+		"workers=%d fec=%d:%d window=%d interval=%d resend=%d downmtu=%d upmtu=%d hold=%d pending=%d polls=%d balanced=%d blockquic=%d edns=%d acknodelay=%d record=%d",
 		cfg.Workers, cfg.FECData, cfg.FECParity, cfg.Window,
 		cfg.KCPInterval, cfg.KCPResend, cfg.DownMTU, cfg.UpMTU,
-		cfg.ReorderHoldMs, cfg.ReorderMaxPending, cfg.MaxPolls, balanced, blockquic, cfg.RecordType,
+		cfg.ReorderHoldMs, cfg.ReorderMaxPending, cfg.MaxPolls, balanced, blockquic, cfg.EDNSSize, acknodelay, cfg.RecordType,
 	)
 }

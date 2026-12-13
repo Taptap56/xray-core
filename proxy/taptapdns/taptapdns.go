@@ -175,6 +175,9 @@ func buildClientConfig(config *Config) (tdclient.Config, error) {
 		ReorderMaxPending: 4096,
 		BlockQUIC:         true,
 		BlockQUICSet:      true,
+		EDNSSize:          1232,
+		ACKNoDelay:        true,
+		ACKNoDelaySet:     true,
 		// Protect stays nil: see the package comment (the app
 		// bypasses its own TUN).
 		Logger: log.New(logWriter{}, "", 0),
