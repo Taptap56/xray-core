@@ -234,10 +234,24 @@ func (c *Client) supervise() {
 		n := parseSessions(c.config.Tuning)
 		var sess []*tdclient.Session
 		var err error
+		// Multi-session load sharing (DNSTT parity: its dialer
+		// divides the total KCP window across sessions). With
+		// sessions>1, "workers" and "polls" are TOTALS split over
+		// the sessions, not per-session values; otherwise N
+		// sessions run N x workers queries against one resolver
+		// path and loaded latency/jitter balloon. sessions=1 (the
+		// default) leaves the config untouched.
+		sessCfg := c.clientCfg
+		if n > 1 {
+			sessCfg.Workers = max(16, c.clientCfg.Workers/n)
+			if c.clientCfg.MaxPolls > 0 {
+				sessCfg.MaxPolls = max(2, c.clientCfg.MaxPolls/n)
+			}
+		}
 		for i := 0; i < n; i++ {
 			ctx, cancel := context.WithTimeout(c.ctx, helloTimeout)
 			var one *tdclient.Session
-			one, err = tdclient.Dial(ctx, c.clientCfg)
+			one, err = tdclient.Dial(ctx, sessCfg)
 			cancel()
 			if err != nil {
 				break
