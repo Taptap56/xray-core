@@ -91,6 +91,7 @@ type Config struct {
 	MaxPolls          int           // max inflight poll queries while active (0 = Workers/2)
 	QueryTimeout      time.Duration // per-query response wait (default 2s)
 	EDNSSize          uint16        // default 1232
+	QueueSize         int           // up/down packet queue (default 16384, DNSTT parity)
 	BlockQUIC         bool          // drop UDP/443 in SOCKS UDP relay (default true)
 	BlockQUICSet      bool
 
@@ -155,6 +156,9 @@ func (c *Config) applyDefaults() error {
 	}
 	if c.EDNSSize == 0 {
 		c.EDNSSize = 1232
+	}
+	if c.QueueSize <= 0 {
+		c.QueueSize = 16384
 	}
 	if !c.BlockQUICSet {
 		c.BlockQUIC = true
@@ -489,8 +493,8 @@ func (s *Session) newGeneration(sessionID uint16, nonce uint32, ack wire.HelloAc
 		upBudget: upBudget, upMTU: upMTU, downMTU: int(ack.DownMTU),
 		fecData: fecData, fecPar: fecPar,
 		pending:   make(map[uint16]wire.Frame),
-		upQueue:   make(chan []byte, 16384),
-		downQueue: make(chan []byte, 16384),
+		upQueue:   make(chan []byte, s.cfg.QueueSize),
+		downQueue: make(chan []byte, s.cfg.QueueSize),
 		bye:       make(chan struct{}),
 	}
 	gen.ctx, gen.cancel = context.WithCancel(s.ctx)

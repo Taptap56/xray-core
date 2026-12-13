@@ -178,6 +178,9 @@ func buildClientConfig(config *Config) (tdclient.Config, error) {
 		EDNSSize:          1232,
 		ACKNoDelay:        true,
 		ACKNoDelaySet:     true,
+		KCPNoDelay:        1,
+		KCPNoDelaySet:     true,
+		QueueSize:         16384,
 		// Protect stays nil: see the package comment (the app
 		// bypasses its own TUN).
 		Logger: log.New(logWriter{}, "", 0),

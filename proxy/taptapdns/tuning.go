@@ -31,6 +31,8 @@ import (
 //	edns       512-4096 EDNSSize (advertised UDP size, default 1232;
 //	                    server fix30 caps responses at 1400)
 //	acknodelay 0/1      ACKNoDelay (default 1, same as fix40)
+//	nodelay    0/1      KCPNoDelay (default 1)
+//	queue      256-65536 QueueSize up/down packet queue (default 16384)
 //	upmtu      50-500   UpMTU (cap only; larger than the query-name
 //	                    budget is ignored by the engine)
 //	hold       1-200    ReorderHoldMs (response resequencer gap, ms)
@@ -96,6 +98,14 @@ func applyTuning(cfg *tdclient.Config, tuning string) {
 				cfg.ACKNoDelay = v == 1
 				cfg.ACKNoDelaySet = true
 			}
+		case "nodelay":
+			var v int
+			if setClampedInt(&v, value, 0, 1) {
+				cfg.KCPNoDelay = v
+				cfg.KCPNoDelaySet = true
+			}
+		case "queue":
+			setClampedInt(&cfg.QueueSize, value, 256, 65536)
 		case "blockquic":
 			var v int
 			if setClampedInt(&v, value, 0, 1) {
@@ -145,9 +155,9 @@ func tuningSummary(cfg tdclient.Config) string {
 		acknodelay = 1
 	}
 	return fmt.Sprintf(
-		"workers=%d fec=%d:%d window=%d interval=%d resend=%d downmtu=%d upmtu=%d hold=%d pending=%d polls=%d balanced=%d blockquic=%d edns=%d acknodelay=%d record=%d",
+		"workers=%d fec=%d:%d window=%d interval=%d resend=%d downmtu=%d upmtu=%d hold=%d pending=%d polls=%d balanced=%d blockquic=%d edns=%d acknodelay=%d nodelay=%d queue=%d record=%d",
 		cfg.Workers, cfg.FECData, cfg.FECParity, cfg.Window,
 		cfg.KCPInterval, cfg.KCPResend, cfg.DownMTU, cfg.UpMTU,
-		cfg.ReorderHoldMs, cfg.ReorderMaxPending, cfg.MaxPolls, balanced, blockquic, cfg.EDNSSize, acknodelay, cfg.RecordType,
+		cfg.ReorderHoldMs, cfg.ReorderMaxPending, cfg.MaxPolls, balanced, blockquic, cfg.EDNSSize, acknodelay, cfg.KCPNoDelay, cfg.QueueSize, cfg.RecordType,
 	)
 }
