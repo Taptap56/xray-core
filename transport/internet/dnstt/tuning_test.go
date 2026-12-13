@@ -18,19 +18,31 @@ func TestSplitTuning(t *testing.T) {
 	if DefaultTuning().ACKNoDelay != 1 {
 		t.Fatalf("acknodelay default must be 1 (fix21): %+v", DefaultTuning())
 	}
-	// mtu alone covers both directions: EDNS (download) + KCP MTU
-	// (upload, clamped to name capacity in NewSession).
+	// edns and mtu are separate knobs: edns = TH/TS answer
+	// container size, mtu = KCP packet/segment size. Neither
+	// overrides the other, in any order.
 	_, tu = SplitTuning("th;mtu=1400")
-	if tu.MTU != 1400 || tu.EDNS != 1400 {
-		t.Fatalf("mtu both directions: %+v", tu)
+	if tu.MTU != 1400 || tu.EDNS != DefaultTuning().EDNS {
+		t.Fatalf("mtu alone must not touch edns: %+v", tu)
 	}
-	// Explicit edns after mtu overrides the download side only.
-	_, tu = SplitTuning("th;mtu=1400;edns=1232")
-	if tu.MTU != 1400 || tu.EDNS != 1232 {
-		t.Fatalf("mtu+edns: %+v", tu)
+	_, tu = SplitTuning("th;edns=1400")
+	if tu.EDNS != 1400 || tu.MTU != 0 {
+		t.Fatalf("edns alone must not touch mtu: %+v", tu)
+	}
+	_, tu = SplitTuning("th;edns=1400;mtu=1400;nodelay=0;interval=2;resend=6;maxpolls=8;queue=16384;sessions=10")
+	if tu.EDNS != 1400 || tu.MTU != 1400 {
+		t.Fatalf("edns+mtu together: %+v", tu)
+	}
+	_, tu = SplitTuning("th;mtu=900;edns=1400")
+	if tu.MTU != 900 || tu.EDNS != 1400 {
+		t.Fatalf("mtu then edns: %+v", tu)
+	}
+	_, tu = SplitTuning("th;edns=900;mtu=1400")
+	if tu.EDNS != 900 || tu.MTU != 1400 {
+		t.Fatalf("edns then mtu must not overwrite edns: %+v", tu)
 	}
 	_, tu = SplitTuning("th;mtu=99999")
-	if tu.MTU != 4096 || tu.EDNS != 4096 {
+	if tu.MTU != 4096 || tu.EDNS != DefaultTuning().EDNS {
 		t.Fatalf("mtu clamp: %+v", tu)
 	}
 	if DefaultTuning().MTU != 0 {

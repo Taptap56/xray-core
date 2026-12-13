@@ -12,9 +12,10 @@ import (
 // tuning behaves exactly like fix18. The values are process-wide: the
 // last Dialer created wins (normally only one entry is active).
 //
-//	edns      advertised EDNS UDP payload size (512..4096, default 1232).
-//	          A server started with -mtu N rejects (FORMERR) a client
-//	          advertising less than N.
+//	edns      advertised EDNS UDP payload size (512..4096, default 1232):
+//	          the size of the TH/TS answer container. A server started
+//	          with -mtu N rejects (FORMERR) a client advertising less
+//	          than N. Separate from mtu; neither overrides the other.
 //	nodelay   KCP nodelay mode, 0 or 1 (default 1). 1 = min RTO 30 ms,
 //	          0 = min RTO 100 ms.
 //	interval  KCP update interval in ms (5..100, default 10).
@@ -25,13 +26,14 @@ import (
 //	          window is limited to half of it.
 //	sessions  parallel DNSTT sessions for non-SSH outbounds (1..8,
 //	          default 4).
-//	mtu       one knob for both directions: download = advertised
-//	          EDNS size (like edns, 512..4096), upload = KCP segment
-//	          MTU, capped at what the tunnel domain's DNS name can
-//	          carry (~130 bytes; a bigger value cannot fit a query
-//	          name, so it is clamped there, never breaks upload).
-//	          mtu=1400 is the usual setting. An explicit edns key
-//	          after mtu overrides the download side only.
+//	mtu       KCP segment MTU (80..4096), the packet size carried
+//	          inside the DNS answers/queries. Separate from edns
+//	          (the answer container size): edns=1400;mtu=1400 sets
+//	          both, in any order, neither overrides the other.
+//	          Upload segments are capped at what the tunnel domain's
+//	          DNS name can carry (~130 bytes; a bigger value cannot
+//	          fit a query name, so it is clamped there, never breaks
+//	          upload). Absent = computed from the domain (fix36).
 //	acknodelay
 //	          1 = ACK every incoming KCP packet immediately instead
 //	          of waiting for the next flush (default 1, v7-fix21);
@@ -105,8 +107,9 @@ func SplitTuning(s string) (string, Tuning) {
 		case "sessions":
 			t.Sessions = clampInt(n, 1, MaxSessions)
 		case "mtu":
+			// Packet/segment size only. EDNS (answer container)
+			// is the separate edns key; do not touch it here.
 			t.MTU = clampInt(n, 80, 4096)
-			t.EDNS = clampInt(n, 512, 4096)
 		case "acknodelay":
 			if n == 0 || n == 1 {
 				t.ACKNoDelay = n
