@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -96,7 +97,8 @@ type Client struct {
 	done   chan struct{} // closed when the supervisor exits
 
 	mu      sync.Mutex
-	sess    *tdclient.Session
+	sess    []*tdclient.Session
+	rr      atomic.Uint64
 	lastErr error
 	changed chan struct{} // closed+replaced on every state change
 	closed  bool
@@ -223,24 +225,41 @@ func (c *Client) supervise() {
 	defer close(c.done)
 	backoff := time.Second
 	for {
-		ctx, cancel := context.WithTimeout(c.ctx, helloTimeout)
-		sess, err := tdclient.Dial(ctx, c.clientCfg)
-		cancel()
-		if err == nil {
+		n := parseSessions(c.config.Tuning)
+		var sess []*tdclient.Session
+		var err error
+		for i := 0; i < n; i++ {
+			ctx, cancel := context.WithTimeout(c.ctx, helloTimeout)
+			var one *tdclient.Session
+			one, err = tdclient.Dial(ctx, c.clientCfg)
+			cancel()
+			if err != nil {
+				break
+			}
+			sess = append(sess, one)
+		}
+		if err == nil && len(sess) == n {
 			c.mu.Lock()
 			if c.closed {
 				c.mu.Unlock()
-				sess.Close()
+				for _, one := range sess {
+					one.Close()
+				}
 				return
 			}
 			c.sess = sess
 			c.lastErr = nil
 			c.broadcastLocked()
 			c.mu.Unlock()
-			errors.LogWarning(context.Background(), "taptapdns: session established")
+			errors.LogWarning(context.Background(), "taptapdns: session established x", len(sess))
 			<-c.ctx.Done()
-			sess.Close()
+			for _, one := range sess {
+				one.Close()
+			}
 			return
+		}
+		for _, one := range sess {
+			one.Close()
 		}
 		c.mu.Lock()
 		c.lastErr = err
@@ -275,8 +294,8 @@ func (c *Client) waitSession(ctx context.Context) (*tdclient.Session, error) {
 		c.mu.Lock()
 		sess, lastErr, changed, closed := c.sess, c.lastErr, c.changed, c.closed
 		c.mu.Unlock()
-		if sess != nil {
-			return sess, nil
+		if len(sess) > 0 {
+			return sess[c.rr.Add(1)%uint64(len(sess))], nil
 		}
 		if closed {
 			return nil, errors.New("taptapdns: outbound is closed")
@@ -366,4 +385,27 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return errors.New("taptapdns: connection ends").Base(err)
 	}
 	return nil
+}
+
+// parseSessions reads sessions=N from tuning (default 1 = fix36
+// single session, clamp 1..16). Each session is an independent
+// KCP+smux tunnel with its own fix36 hello/resequencer/long-poll;
+// streams are distributed round-robin, so ordering and jitter
+// behaviour inside one stream are unchanged.
+func parseSessions(tuning string) int {
+	for _, part := range strings.Split(tuning, ";") {
+		key, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if ok && strings.EqualFold(strings.TrimSpace(key), "sessions") {
+			if v, err := strconv.Atoi(strings.TrimSpace(value)); err == nil {
+				if v < 1 {
+					return 1
+				}
+				if v > 16 {
+					return 16
+				}
+				return v
+			}
+		}
+	}
+	return 1
 }
