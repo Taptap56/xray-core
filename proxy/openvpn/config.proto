@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package xray.proxy.openvpn;
+option csharp_namespace = "Xray.Proxy.Openvpn";
+option go_package = "github.com/xtls/xray-core/proxy/openvpn";
+option java_package = "com.xray.proxy.openvpn";
+option java_multiple_files = true;
+
+// Config is the configuration of the OpenVPN (UDP) outbound client,
+// built on sing-openvpn with Xray's built-in TCP/IP stack as the
+// netstack: IP packets from the stack go into the tunnel, packets
+// from the tunnel go into the stack, and TCP/UDP destinations are
+// dialed through the stack like the WireGuard outbound.
+message Config {
+  // Server address (domain or IP).
+  string address = 1;
+  // Server UDP port. 0 means 1194.
+  uint32 port = 2;
+  // Username for auth-user-pass (also accepted as "uuid" in JSON).
+  string username = 3;
+  // Password for auth-user-pass.
+  string password = 4;
+  // TLS verify-x509-name value. Empty means no name check beyond
+  // the CA chain.
+  string sni = 5;
+  // SHA-256 of the peer leaf certificate (DER), hex or base64,
+  // passed as peer-fingerprint. Empty means CA verification only.
+  string pinned_peer_cert_sha256 = 6;
+  // Unused for OpenVPN; kept for a uniform settings shape.
+  string congestion = 7;
+  // Unused for OpenVPN; kept for a uniform settings shape.
+  repeated string alpn = 8;
+  // Extra settings, "key=value;key=value". Material keys ca, cert,
+  // key, tls_auth, tls_crypt, static_key take PEM text (with literal
+  // \n escapes) or base64-of-PEM. Other keys: cipher, ciphers, auth,
+  // mtu, mode (tls|static_key), key_direction, pull (0/1),
+  // allow_insecure (1=do not require a CA), remote_cert_tls,
+  // verify_x509_type, username, password.
+  string params = 9;
+}

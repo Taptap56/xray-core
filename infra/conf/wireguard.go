@@ -56,6 +56,32 @@ func (c *WireGuardPeerConfig) Build() (*wireguard.PeerConfig, error) {
 	return config, nil
 }
 
+// AmneziaConfig carries the AmneziaWG obfuscation parameters.
+// Setting any of them switches the client to the amneziawg-go
+// device; the values must match the server.
+type AmneziaConfig struct {
+	Jc   uint32 `json:"jc"`
+	Jmin uint32 `json:"jmin"`
+	Jmax uint32 `json:"jmax"`
+	S1   uint32 `json:"s1"`
+	S2   uint32 `json:"s2"`
+	H1   uint32 `json:"h1"`
+	H2   uint32 `json:"h2"`
+	H3   uint32 `json:"h3"`
+	H4   uint32 `json:"h4"`
+}
+
+func (c *AmneziaConfig) build() *wireguard.AmneziaParams {
+	if c == nil {
+		return nil
+	}
+	return &wireguard.AmneziaParams{
+		Jc: c.Jc, Jmin: c.Jmin, Jmax: c.Jmax,
+		S1: c.S1, S2: c.S2,
+		H1: c.H1, H2: c.H2, H3: c.H3, H4: c.H4,
+	}
+}
+
 type WireGuardConfig struct {
 	IsClient bool `json:""`
 
@@ -66,6 +92,19 @@ type WireGuardConfig struct {
 	MTU         int32                  `json:"mtu"`
 	Reserved    []byte                 `json:"reserved"`
 	DNS         []string               `json:"remoteDNS"`
+
+	// AmneziaWG parameters, nested ("amnezia": {"jc": 4, ...}) or
+	// flat ("jc": 4, ...). Flat values win when both are set.
+	Amnezia *AmneziaConfig `json:"amnezia"`
+	Jc      uint32         `json:"jc"`
+	Jmin    uint32         `json:"jmin"`
+	Jmax    uint32         `json:"jmax"`
+	S1      uint32         `json:"s1"`
+	S2      uint32         `json:"s2"`
+	H1      uint32         `json:"h1"`
+	H2      uint32         `json:"h2"`
+	H3      uint32         `json:"h3"`
+	H4      uint32         `json:"h4"`
 }
 
 func (c *WireGuardConfig) Build() (proto.Message, error) {
@@ -127,6 +166,32 @@ func (c *WireGuardConfig) Build() (proto.Message, error) {
 	config.IsClient = c.IsClient
 	config.NoKernelTun = c.NoKernelTun
 	config.DNS = c.DNS
+
+	amnezia := c.Amnezia.build()
+	flat := (&AmneziaConfig{
+		Jc: c.Jc, Jmin: c.Jmin, Jmax: c.Jmax,
+		S1: c.S1, S2: c.S2,
+		H1: c.H1, H2: c.H2, H3: c.H3, H4: c.H4,
+	}).build()
+	if flat.Jc|flat.Jmin|flat.Jmax|flat.S1|flat.S2|flat.H1|flat.H2|flat.H3|flat.H4 != 0 {
+		if amnezia == nil {
+			amnezia = flat
+		} else {
+			// Flat values override the nested object field by field.
+			for _, pair := range []struct{ dst, src *uint32 }{
+				{&amnezia.Jc, &flat.Jc}, {&amnezia.Jmin, &flat.Jmin},
+				{&amnezia.Jmax, &flat.Jmax}, {&amnezia.S1, &flat.S1},
+				{&amnezia.S2, &flat.S2}, {&amnezia.H1, &flat.H1},
+				{&amnezia.H2, &flat.H2}, {&amnezia.H3, &flat.H3},
+				{&amnezia.H4, &flat.H4},
+			} {
+				if *pair.src != 0 {
+					*pair.dst = *pair.src
+				}
+			}
+		}
+	}
+	config.Amnezia = amnezia
 
 	return config, nil
 }

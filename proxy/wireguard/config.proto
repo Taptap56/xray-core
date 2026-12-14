@@ -16,6 +16,24 @@ message PeerConfig {
   repeated string allowed_ips = 5;
 }
 
+// AmneziaParams carries the AmneziaWG obfuscation parameters.
+// When any field is non-zero the client uses the amneziawg-go
+// device instead of the plain WireGuard device. The values must
+// match the server: jc junk packets of jmin..jmax bytes before the
+// handshake, s1/s2 junk prepended to init/response packets, and
+// h1..h4 magic headers replacing the message type words.
+message AmneziaParams {
+  uint32 jc = 1;
+  uint32 jmin = 2;
+  uint32 jmax = 3;
+  uint32 s1 = 4;
+  uint32 s2 = 5;
+  uint32 h1 = 6;
+  uint32 h2 = 7;
+  uint32 h3 = 8;
+  uint32 h4 = 9;
+}
+
 message DeviceConfig {
   string secret_key = 1;
   repeated string endpoint = 2;
@@ -27,4 +45,5 @@ message DeviceConfig {
   bool is_client = 8;
   bool no_kernel_tun = 9;
   repeated string DNS = 10;
+  AmneziaParams amnezia = 11;
 }

@@ -12,6 +12,7 @@ import (
 
 	"golang.zx2c4.com/wireguard/tun"
 
+	adevice "github.com/amnezia-vpn/amneziawg-go/device"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/dice"
@@ -38,6 +39,7 @@ type Handler struct {
 	tnet  *Net
 	bind  *bind
 	dev   *device.Device
+	adev  *adevice.Device // set instead of dev on the AmneziaWG path
 	ipc   string
 	mu    sync.Mutex
 }
@@ -137,7 +139,16 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 			})
 		},
 	}
-	dev := device.NewDevice(blockup, bind, logger)
+	amnezia := amneziaEnabled(conf.Amnezia)
+	bind.amnezia = amnezia
+	var dev *device.Device
+	var adev *adevice.Device
+	if amnezia {
+		alogger := &adevice.Logger{Verbosef: logger.Verbosef, Errorf: logger.Errorf}
+		adev = adevice.NewDevice(newAmneziaTun(blockup), &amneziaBind{b: bind}, alogger)
+	} else {
+		dev = device.NewDevice(blockup, bind, logger)
+	}
 	bind.ctx = context.Background()
 	bind.resolveFunc = MakeResolveLocal(d, streamSettings)
 	bind.listenFunc = func(ctx context.Context) (net.PacketConn, error) {
@@ -175,9 +186,16 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 		}
 		return pktConn, nil
 	}
-	bind.downFunc = dev.Down
+	if amnezia {
+		bind.downFunc = adev.Down
+	} else {
+		bind.downFunc = dev.Down
+	}
 	bind.reserved = conf.Reserved
 	var cfg strings.Builder
+	if amnezia {
+		cfg.WriteString(amneziaIPC(conf.Amnezia))
+	}
 	cfg.WriteString("private_key=" + conf.SecretKey + "\n")
 	for _, peer := range conf.Peers {
 		cfg.WriteString("public_key=" + peer.PublicKey + "\n")
@@ -200,6 +218,7 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 		tnet:  tnet,
 		bind:  bind,
 		dev:   dev,
+		adev:  adev,
 		ipc:   cfg.String(),
 	}, nil
 }
@@ -301,13 +320,17 @@ func (h *Handler) Close() (err error) {
 		h.dev.Close()
 		h.dev = nil
 	}
+	if h.adev != nil {
+		h.adev.Close()
+		h.adev = nil
+	}
 	return nil
 }
 
 func (h *Handler) up(ctx context.Context) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.dev == nil {
+	if h.dev == nil && h.adev == nil {
 		return errors.New("closed")
 	}
 	h.bind.SetCtx(ctx)
@@ -315,10 +338,19 @@ func (h *Handler) up(ctx context.Context) error {
 		h.canup.Store(true)
 	}
 	if len(h.ipc) > 0 {
-		if err := h.dev.IpcSet(h.ipc); err != nil {
+		var err error
+		if h.adev != nil {
+			err = h.adev.IpcSet(h.ipc)
+		} else {
+			err = h.dev.IpcSet(h.ipc)
+		}
+		if err != nil {
 			return err
 		}
 		h.ipc = ""
+	}
+	if h.adev != nil {
+		return h.adev.Up()
 	}
 	return h.dev.Up()
 }

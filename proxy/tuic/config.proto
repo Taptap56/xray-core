@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package xray.proxy.tuic;
+option csharp_namespace = "Xray.Proxy.Tuic";
+option go_package = "github.com/xtls/xray-core/proxy/tuic";
+option java_package = "com.xray.proxy.tuic";
+option java_multiple_files = true;
+
+// Config is the configuration of the TUIC v5 outbound client.
+// One shared QUIC connection carries every TCP stream and UDP
+// association; it is dialed lazily and redialed when it dies.
+message Config {
+  // Server address (domain or IP).
+  string address = 1;
+  // Server UDP port.
+  uint32 port = 2;
+  // Client UUID.
+  string uuid = 3;
+  // Client password (raw; hashed via the TLS exporter per spec).
+  string password = 4;
+  // TLS SNI. Empty means the address (when it is a domain).
+  string sni = 5;
+  // SHA-256 of the peer leaf certificate (DER), hex or base64.
+  // When set, the chain is not verified against roots; the pin
+  // must match. Empty means normal root verification.
+  string pinned_peer_cert_sha256 = 6;
+  // Congestion control: "bbr" (default), "cubic", "new_reno".
+  string congestion = 7;
+  // ALPN list. Empty means ["h3"].
+  repeated string alpn = 8;
+  // Extra tuning, "key=value;key=value". Keys: udp_relay_mode
+  // (native|quic), heartbeat (seconds, 0=off), max_udp_packet_size,
+  // allow_insecure (1=skip cert verification), disable_sni (1).
+  string params = 9;
+}

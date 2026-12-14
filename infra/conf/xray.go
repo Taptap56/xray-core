@@ -60,6 +60,9 @@ var (
 		"ssh":         func() interface{} { return new(SSHClientConfig) },
 		"dnstt":       func() interface{} { return new(DNSTTClientConfig) },
 		"taptapdns":   func() interface{} { return new(TaptapDnsClientConfig) },
+		"tuic":        func() interface{} { return new(TUICClientConfig) },
+		"juicity":     func() interface{} { return new(JuicityClientConfig) },
+		"openvpn":     func() interface{} { return new(OpenVPNClientConfig) },
 	}, "protocol", "settings")
 )
 
