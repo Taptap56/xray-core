@@ -13,10 +13,11 @@
 // it), it only carries the bytes. There is no SOCKS listener and no
 // separate process: the tunnel runs in-process, inside the core.
 //
-// Limitations (by protocol design, not by implementation):
-//   - TCP only. DNSTT carries TCP streams; UDP destinations are
-//     rejected. (DNS itself is served by Xray's own DNS outbound,
-//     not by this handler.)
+// DNSTT carries TCP streams. A UDP destination (Hysteria2 under
+// DNSTT) is framed as length-prefixed datagrams inside one stream
+// and unframed by a relay behind the server's fixed port; see
+// udp_framing.go. (DNS itself is served by Xray's own DNS outbound,
+// not by this handler.)
 package dnstt
 
 import (
@@ -113,8 +114,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	destination := ob.Target
 
 	if destination.Network == net.Network_UDP {
-		// DNSTT carries TCP streams only; there is no UDP channel.
-		return errors.New("dnstt: UDP is not supported by the DNSTT outbound")
+		return c.processUDP(ctx, link, destination)
 	}
 
 	// The DNSTT session ignores the address (inner "fixed"); the
