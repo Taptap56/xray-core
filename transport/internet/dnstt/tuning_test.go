@@ -72,4 +72,24 @@ func TestSplitTuning(t *testing.T) {
 	if tu.Sockets != 1 || tu.Inflight != 0 || tu.SockBuf != 0 {
 		t.Fatalf("tomato zero: %+v", tu)
 	}
+	// fix37 pollactive: off by default, clamped when set.
+	if DefaultTuning().PollActive != 0 {
+		t.Fatalf("pollactive must default to off: %+v", DefaultTuning())
+	}
+	_, tu = SplitTuning("th;pollactive=1000")
+	if tu.PollActive != 1000 {
+		t.Fatalf("pollactive: %+v", tu)
+	}
+	_, tu = SplitTuning("th;pollactive=5")
+	if tu.PollActive != 200 {
+		t.Fatalf("pollactive low clamp: %+v", tu)
+	}
+	_, tu = SplitTuning("th;pollactive=99999")
+	if tu.PollActive != 10000 {
+		t.Fatalf("pollactive high clamp: %+v", tu)
+	}
+	_, tu = SplitTuning("th;pollactive=0")
+	if tu.PollActive != 0 {
+		t.Fatalf("pollactive zero: %+v", tu)
+	}
 }

@@ -66,6 +66,18 @@ import (
 //	          (duplicates from fanned-out resolvers and late
 //	          answers no longer distort the count) and the
 //	          expiry follows the measured RTT, 1.6 s at least.
+//	pollactive
+//	          fix37: cap, in ms (200..10000), of the idle poll
+//	          back-off while the session has carried traffic in
+//	          the last 30 s; 0/absent = off (old behaviour: the
+//	          back-off doubles from 0.5 s up to 10 s). Live video
+//	          fetches data the server only has after a wait (a
+//	          blocking playlist reload, a segment still being
+//	          produced) and that data waits for the next poll, so
+//	          with a long back-off it arrives seconds late and
+//	          the player spins. 1000 keeps a poll almost always
+//	          waiting at the server; after 30 s idle the long
+//	          back-off returns, so an idle tunnel stays quiet.
 //	sockbuf   UDP socket read buffer in KiB (64..16384, default 0
 //	          = system default). Write buffer is a quarter of it.
 //	          Tomato uses 4096 read / 1024 write: bursts of answers
@@ -85,6 +97,7 @@ type Tuning struct {
 	EarlyRetrans int // 1 = stock early retransmit on
 	Inflight     int // 0 = limiter off; else max in-flight cap
 	SockBuf      int // KiB read buffer; 0 = system default
+	PollActive   int // ms cap of the poll back-off while active; 0 = off
 }
 
 // DefaultTuning is the fix18 behaviour plus acknodelay=1 (fix21).
@@ -166,6 +179,12 @@ func SplitTuning(s string) (string, Tuning) {
 				t.Inflight = clampInt(n, 32, 2048)
 			} else {
 				t.Inflight = 0
+			}
+		case "pollactive":
+			if n <= 0 {
+				t.PollActive = 0
+			} else {
+				t.PollActive = clampInt(n, 200, 10000)
 			}
 		case "sockbuf":
 			if n <= 0 {

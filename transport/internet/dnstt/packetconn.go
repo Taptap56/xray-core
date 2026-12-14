@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync/atomic"
 	"time"
-
 )
 
 const (
@@ -27,8 +27,11 @@ const (
 	// to a maximum of maxPollDelay. The poll timer is reset to
 	// initPollDelay whenever an a send occurs that is not the result of the
 	// poll timer expiring.
-	initPollDelay       = 500 * time.Millisecond
-	maxPollDelay        = 10 * time.Second
+	initPollDelay = 500 * time.Millisecond
+	maxPollDelay  = 10 * time.Second
+	// pollActiveWindow: how long after the last data (either way)
+	// the session counts as active for tuning pollactive.
+	pollActiveWindow    = 30 * time.Second
 	pollDelayMultiplier = 2.0
 
 	// A limit on the number of empty poll requests we may send in a burst
@@ -80,6 +83,9 @@ type DNSPacketConn struct {
 	// Sending on pollChan permits sendLoop to send an empty polling query.
 	// sendLoop also does its own polling according to a time schedule.
 	pollChan chan struct{}
+	// lastActive is the time (UnixNano) data last crossed the
+	// session in either direction; see tuning pollactive.
+	lastActive atomic.Int64
 	// flight is the adaptive in-flight query limiter (tuning
 	// inflight=N, Tomato trick); nil = off, old behaviour.
 	flight *flightLimiter
@@ -320,6 +326,7 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		// serve as another stream of polls whose rate is proportional
 		// to the rate of incoming packets.
 		if any {
+			c.lastActive.Store(time.Now().UnixNano())
 			// v7-fix14: polls = packets in this response, 1..maxPolls
 			// (SuryaTunnel dtclDNSPacketConn.recvLoop: clamp(n,1,4)).
 			polls := npkt
@@ -367,29 +374,29 @@ func chunks(p []byte, n int) [][]byte {
 //
 //  0. Start with the raw packet contents.
 //
-//	supercalifragilisticexpialidocious
+//     supercalifragilisticexpialidocious
 //
 //  1. Length-prefix the packet and add random padding. A length prefix L < 0xe0
 //     means a data packet of L bytes. A length prefix L ≥ 0xe0 means padding
 //     of L − 0xe0 bytes (not counting the length of the length prefix itself).
 //
-//	\xe3\xd9\xa3\x15\x22supercalifragilisticexpialidocious
+//     \xe3\xd9\xa3\x15\x22supercalifragilisticexpialidocious
 //
 //  2. Prefix the ClientID.
 //
-//	CLIENTID\xe3\xd9\xa3\x15\x22supercalifragilisticexpialidocious
+//     CLIENTID\xe3\xd9\xa3\x15\x22supercalifragilisticexpialidocious
 //
 //  3. Base32-encode, without padding and in lower case.
 //
-//	ingesrkokreujy6zumkse43vobsxey3bnruwm4tbm5uwy2ltoruwgzlyobuwc3djmrxwg2lpovzq
+//     ingesrkokreujy6zumkse43vobsxey3bnruwm4tbm5uwy2ltoruwgzlyobuwc3djmrxwg2lpovzq
 //
 //  4. Break into labels of at most 63 octets.
 //
-//	ingesrkokreujy6zumkse43vobsxey3bnruwm4tbm5uwy2ltoruwgzlyobuwc3d.jmrxwg2lpovzq
+//     ingesrkokreujy6zumkse43vobsxey3bnruwm4tbm5uwy2ltoruwgzlyobuwc3d.jmrxwg2lpovzq
 //
 //  5. Append the domain.
 //
-//	ingesrkokreujy6zumkse43vobsxey3bnruwm4tbm5uwy2ltoruwgzlyobuwc3d.jmrxwg2lpovzq.t.example.com
+//     ingesrkokreujy6zumkse43vobsxey3bnruwm4tbm5uwy2ltoruwgzlyobuwc3d.jmrxwg2lpovzq.t.example.com
 func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) error {
 	var id uint16
 	binary.Read(rand.Reader, binary.BigEndian, &id)
@@ -487,6 +494,7 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		}
 
 		if len(p) > 0 {
+			c.lastActive.Store(time.Now().UnixNano())
 			// A data-carrying packet displaces one pending poll
 			// opportunity, if any.
 			select {
@@ -499,8 +507,13 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			// We're polling because it's been a while since we last
 			// polled. Increase the poll delay.
 			pollDelay = time.Duration(float64(pollDelay) * pollDelayMultiplier)
-			if pollDelay > maxPollDelay {
-				pollDelay = maxPollDelay
+			ceil := maxPollDelay
+			if pa := currentTuning().PollActive; pa > 0 &&
+				time.Since(time.Unix(0, c.lastActive.Load())) < pollActiveWindow {
+				ceil = time.Duration(pa) * time.Millisecond
+			}
+			if pollDelay > ceil {
+				pollDelay = ceil
 			}
 		} else {
 			// We're sending an actual data packet, or we're polling
