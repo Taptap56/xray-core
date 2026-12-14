@@ -164,6 +164,11 @@ func NewSession(transport net.PacketConn, remote net.Addr, cfg SessionConfig) (*
 	// next flush (kcp-go SetACKNoDelay). Default on; acknodelay=0 in
 	// the entry tuning restores the fix20 behaviour.
 	kcpConn.SetACKNoDelay(tu.ACKNoDelay == 1)
+	// Tomato trick: earlyretrans=0 stops KCP resending a segment
+	// merely because a later one was ACKed first. With sockets>1
+	// answers reorder across source ports and those resends are
+	// wasted. Default 1 = stock behaviour.
+	kcpConn.SetEarlyRetransmit(tu.EarlyRetrans == 1)
 	// The packet queues drop silently when full, so the window must
 	// stay well below them (v7-fix19: at most half the queue).
 	if limit := queueSize() / 2; window > limit {

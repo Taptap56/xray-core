@@ -76,3 +76,6 @@ tool (
 	google.golang.org/grpc/cmd/protoc-gen-go-grpc
 	google.golang.org/protobuf/cmd/protoc-gen-go
 )
+
+// TAPTAP: kcp-go fork with SetEarlyRetransmit (see third_party/kcp-go/TAPTAP-FORK.md).
+replace github.com/xtaci/kcp-go/v5 => ./third_party/kcp-go

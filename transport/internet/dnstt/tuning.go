@@ -40,6 +40,32 @@ import (
 //	          0 = fix20 behaviour. ACKs compete with upload data
 //	          for query slots, so immediate ACKs clock the peer's
 //	          window sooner at the cost of more, smaller queries.
+//
+// Tomato Tunnel tricks (dudul19/luci-app-tomato-tunnel, fix36-tomato).
+// All default to the old behaviour; each is opt-in per entry:
+//
+//	sockets   UDP sockets per session (1..8, default 1). Queries of
+//	          one session spread round-robin over that many source
+//	          ports, so a carrier limiting each UDP flow sees
+//	          several flows. The server tells clients apart by the
+//	          ClientID in the query name, not the source port.
+//	          UDP resolver only; DoH/DoT ignore it.
+//	earlyretrans
+//	          KCP early retransmit, 0 or 1 (default 1 = stock).
+//	          0 stops resending a segment merely because a later
+//	          one was ACKed first — with sockets>1 answers reorder
+//	          and those resends are wasted. Pair with sockets.
+//	inflight  adaptive in-flight query limiter, Tomato style.
+//	          0/absent = off (old behaviour). 1 = on with max cap
+//	          512; any other value is the max cap (32..2048). The
+//	          cap starts at 64, grows while answers come back and
+//	          shrinks x0.85 when >5% of a 1.6 s window's queries
+//	          go unanswered, so a resolver dropping queries makes
+//	          the client brake instead of flooding harder.
+//	sockbuf   UDP socket read buffer in KiB (64..16384, default 0
+//	          = system default). Write buffer is a quarter of it.
+//	          Tomato uses 4096 read / 1024 write: bursts of answers
+//	          are not dropped by the kernel before being read.
 type Tuning struct {
 	EDNS       int
 	NoDelay    int
@@ -50,18 +76,25 @@ type Tuning struct {
 	Sessions   int // 0 = caller's default
 	ACKNoDelay int
 	MTU        int // 0 = computed from domain (fix36 behaviour)
+	// Tomato tricks; defaults = old behaviour.
+	Sockets      int // 1 = single UDP socket per session
+	EarlyRetrans int // 1 = stock early retransmit on
+	Inflight     int // 0 = limiter off; else max in-flight cap
+	SockBuf      int // KiB read buffer; 0 = system default
 }
 
 // DefaultTuning is the fix18 behaviour plus acknodelay=1 (fix21).
 func DefaultTuning() Tuning {
 	return Tuning{
-		EDNS:       ednsUDPPayloadSize,
-		NoDelay:    1,
-		Interval:   10,
-		Resend:     2,
-		MaxPolls:   maxPollsSingle,
-		Queue:      QueueSize,
-		ACKNoDelay: 1,
+		EDNS:         ednsUDPPayloadSize,
+		NoDelay:      1,
+		Interval:     10,
+		Resend:       2,
+		MaxPolls:     maxPollsSingle,
+		Queue:        QueueSize,
+		ACKNoDelay:   1,
+		Sockets:      1,
+		EarlyRetrans: 1,
 	}
 }
 
@@ -113,6 +146,28 @@ func SplitTuning(s string) (string, Tuning) {
 		case "acknodelay":
 			if n == 0 || n == 1 {
 				t.ACKNoDelay = n
+			}
+		case "sockets":
+			t.Sockets = clampInt(n, 1, 8)
+		case "earlyretrans":
+			if n == 0 || n == 1 {
+				t.EarlyRetrans = n
+			}
+		case "inflight":
+			// 0 = off, 1 = on with Tomato's max cap 512,
+			// anything else is the max cap itself.
+			if n == 1 {
+				t.Inflight = 512
+			} else if n > 1 {
+				t.Inflight = clampInt(n, 32, 2048)
+			} else {
+				t.Inflight = 0
+			}
+		case "sockbuf":
+			if n <= 0 {
+				t.SockBuf = 0
+			} else {
+				t.SockBuf = clampInt(n, 64, 16384)
 			}
 		}
 	}

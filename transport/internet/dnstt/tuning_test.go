@@ -7,7 +7,7 @@ func TestSplitTuning(t *testing.T) {
 	if base != "1ft2" {
 		t.Fatalf("base %q", base)
 	}
-	want := Tuning{EDNS: 1400, NoDelay: 0, Interval: 10, Resend: 3, MaxPolls: 2, Queue: 32768, Sessions: 2, ACKNoDelay: 0}
+	want := Tuning{EDNS: 1400, NoDelay: 0, Interval: 10, Resend: 3, MaxPolls: 2, Queue: 32768, Sessions: 2, ACKNoDelay: 0, Sockets: 1, EarlyRetrans: 1}
 	if tu != want {
 		t.Fatalf("got %+v want %+v", tu, want)
 	}
@@ -51,5 +51,25 @@ func TestSplitTuning(t *testing.T) {
 	_, tu = SplitTuning("txt;edns=99999;interval=1;nodelay=7;acknodelay=7")
 	if tu.EDNS != 4096 || tu.Interval != 5 || tu.NoDelay != 1 || tu.ACKNoDelay != 1 {
 		t.Fatalf("clamp: %+v", tu)
+	}
+	// Tomato tricks: empty tuning = old behaviour.
+	if d := DefaultTuning(); d.Sockets != 1 || d.EarlyRetrans != 1 || d.Inflight != 0 || d.SockBuf != 0 {
+		t.Fatalf("tomato defaults must be old behaviour: %+v", d)
+	}
+	_, tu = SplitTuning("th;sockets=4;earlyretrans=0;inflight=512;sockbuf=4096")
+	if tu.Sockets != 4 || tu.EarlyRetrans != 0 || tu.Inflight != 512 || tu.SockBuf != 4096 {
+		t.Fatalf("tomato keys: %+v", tu)
+	}
+	_, tu = SplitTuning("th;inflight=1")
+	if tu.Inflight != 512 {
+		t.Fatalf("inflight=1 must mean on with max 512: %+v", tu)
+	}
+	_, tu = SplitTuning("th;sockets=99;earlyretrans=7;inflight=99999;sockbuf=99999")
+	if tu.Sockets != 8 || tu.EarlyRetrans != 1 || tu.Inflight != 2048 || tu.SockBuf != 16384 {
+		t.Fatalf("tomato clamp: %+v", tu)
+	}
+	_, tu = SplitTuning("th;sockets=0;inflight=0;sockbuf=0")
+	if tu.Sockets != 1 || tu.Inflight != 0 || tu.SockBuf != 0 {
+		t.Fatalf("tomato zero: %+v", tu)
 	}
 }

@@ -851,14 +851,36 @@ func (d *Dialer) openTransport(spec resolverSpec) (net.PacketConn, net.Addr, err
 			}
 			addrs = append(addrs, udpAddr)
 		}
-		pc, err := net.ListenPacket("udp", ":0")
-		if err != nil {
-			return nil, nil, errors.New("dnstt: listen udp").Base(err)
+		// Tomato tricks: sockets=N spreads this session's queries
+		// round-robin over N UDP source ports (one ClientID/KCP,
+		// several flows); sockbuf=KiB raises each socket's
+		// buffers. Defaults (sockets=1, sockbuf=0) are exactly
+		// the old single-socket behaviour.
+		tu := currentTuning()
+		nSockets := tu.Sockets
+		if nSockets < 1 {
+			nSockets = 1
 		}
-		if len(addrs) > 1 {
-			return &multiResolverConn{conn: pc, addrs: addrs}, addrs[0], nil
+		conns := make([]net.PacketConn, 0, nSockets)
+		for i := 0; i < nSockets; i++ {
+			pc, err := net.ListenPacket("udp", ":0")
+			if err != nil {
+				for _, c := range conns {
+					_ = c.Close()
+				}
+				return nil, nil, errors.New("dnstt: listen udp").Base(err)
+			}
+			applySockBuf(pc, tu.SockBuf)
+			if len(addrs) > 1 {
+				conns = append(conns, &multiResolverConn{conn: pc, addrs: addrs})
+			} else {
+				conns = append(conns, pc)
+			}
 		}
-		return pc, addrs[0], nil
+		if nSockets == 1 {
+			return conns[0], addrs[0], nil
+		}
+		return newMultiSocketConn(conns, len(addrs) > 1), addrs[0], nil
 	}
 }
 

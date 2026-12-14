@@ -80,6 +80,9 @@ type DNSPacketConn struct {
 	// Sending on pollChan permits sendLoop to send an empty polling query.
 	// sendLoop also does its own polling according to a time schedule.
 	pollChan chan struct{}
+	// flight is the adaptive in-flight query limiter (tuning
+	// inflight=N, Tomato trick); nil = off, old behaviour.
+	flight *flightLimiter
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// recvLoop and sendLoop take the messages out of the receive and send
 	// queues and actually put them on the network.
@@ -113,6 +116,9 @@ func NewDNSPacketConnWithRecordType(transport net.PacketConn, addr net.Addr, dom
 		recordType:      recordType,
 		pollChan:        make(chan struct{}, pollLimit),
 		QueuePacketConn: NewQueuePacketConn(clientID, 0),
+	}
+	if n := currentTuning().Inflight; n > 0 {
+		c.flight = newFlightLimiter(n)
 	}
 	go func() {
 		err := c.recvLoop(transport)
@@ -255,7 +261,7 @@ func nextPacket(r *bytes.Reader) ([]byte, error) {
 // window.
 func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 	maxPolls := currentTuning().MaxPolls
-	if m, ok := transport.(*multiResolverConn); ok && len(m.addrs) > 1 && maxPolls > maxPollsMulti {
+	if isMultiResolverTransport(transport) && maxPolls > maxPollsMulti {
 		maxPolls = maxPollsMulti
 	}
 	for {
@@ -288,6 +294,11 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 			continue
 		}
 
+		if c.flight != nil {
+			// Any DNS response proves one query got through,
+			// even an empty poll answer.
+			c.flight.answered()
+		}
 		payload := dnsResponsePayload(&resp, c.domain, c.recordType)
 
 		// Pull out the packets contained in the payload.
@@ -494,6 +505,13 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			pollDelay = initPollDelay
 		}
 		pollTimer.Reset(pollDelay)
+
+		// Adaptive in-flight limiter (tuning inflight=N): brake
+		// when too many queries are unanswered. Polls wait too —
+		// they are queries like any other.
+		if c.flight != nil && !c.flight.wait(c.closed) {
+			return nil
+		}
 
 		// Unlike in the server, in the client we assume that because
 		// the data capacity of queries is so limited, it's not worth
