@@ -297,7 +297,7 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		if c.flight != nil {
 			// Any DNS response proves one query got through,
 			// even an empty poll answer.
-			c.flight.answered()
+			c.flight.answered(resp.ID)
 		}
 		payload := dnsResponsePayload(&resp, c.domain, c.recordType)
 
@@ -391,6 +391,15 @@ func chunks(p []byte, n int) [][]byte {
 //
 //	ingesrkokreujy6zumkse43vobsxey3bnruwm4tbm5uwy2ltoruwgzlyobuwc3d.jmrxwg2lpovzq.t.example.com
 func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) error {
+	var id uint16
+	binary.Read(rand.Reader, binary.BigEndian, &id)
+	return c.sendID(transport, p, addr, id)
+}
+
+// sendID is send with an explicit DNS message ID. The in-flight
+// limiter picks the ID itself so it can match the answer to the
+// query (fix37).
+func (c *DNSPacketConn) sendID(transport net.PacketConn, p []byte, addr net.Addr, id uint16) error {
 	var decoded []byte
 	{
 		if len(p) >= 224 {
@@ -424,8 +433,6 @@ func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) 
 		return err
 	}
 
-	var id uint16
-	binary.Read(rand.Reader, binary.BigEndian, &id)
 	query := &Message{
 		ID:    id,
 		Flags: 0x0100, // QR = 0, RD = 1
@@ -509,8 +516,26 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		// Adaptive in-flight limiter (tuning inflight=N): brake
 		// when too many queries are unanswered. Polls wait too —
 		// they are queries like any other.
-		if c.flight != nil && !c.flight.wait(c.closed) {
-			return nil
+		if c.flight != nil {
+			id, ok := c.flight.wait(c.closed)
+			if !ok {
+				return nil
+			}
+			// fix37: the wait may have been long. If an empty
+			// poll was picked before it and data has been queued
+			// meanwhile, the slot goes to the data (data always
+			// displaces a poll; the poll is dropped).
+			if len(p) == 0 {
+				select {
+				case q := <-outgoing:
+					p = q
+				default:
+				}
+			}
+			if err := c.sendID(transport, p, addr, id); err != nil {
+				c.flight.cancel(id)
+			}
+			continue
 		}
 
 		// Unlike in the server, in the client we assume that because

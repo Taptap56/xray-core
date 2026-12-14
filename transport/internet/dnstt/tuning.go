@@ -59,9 +59,13 @@ import (
 //	          0/absent = off (old behaviour). 1 = on with max cap
 //	          512; any other value is the max cap (32..2048). The
 //	          cap starts at 64, grows while answers come back and
-//	          shrinks x0.85 when >5% of a 1.6 s window's queries
-//	          go unanswered, so a resolver dropping queries makes
+//	          shrinks x0.85 when >5% of a window's queries go
+//	          unanswered, so a resolver dropping queries makes
 //	          the client brake instead of flooding harder.
+//	          fix37: answers are matched to queries by DNS ID
+//	          (duplicates from fanned-out resolvers and late
+//	          answers no longer distort the count) and the
+//	          expiry follows the measured RTT, 1.6 s at least.
 //	sockbuf   UDP socket read buffer in KiB (64..16384, default 0
 //	          = system default). Write buffer is a quarter of it.
 //	          Tomato uses 4096 read / 1024 write: bursts of answers
