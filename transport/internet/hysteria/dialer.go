@@ -56,9 +56,24 @@ func (c *client) status() status {
 }
 
 func (c *client) close() {
-	c.conn.CloseWithError(closeErrCodeOK, "")
-	c.tr.Close()
-	c.pktConn.Close()
+	if c.conn != nil {
+		c.conn.CloseWithError(closeErrCodeOK, "")
+	}
+	// Close the packet conn BEFORE the QUIC transport:
+	// Transport.Close waits for its listen loop, which blocks in
+	// pktConn.ReadFrom. Over a real UDP socket its read-deadline
+	// trick wakes that loop, but over a dialerProxy packet conn
+	// (Hysteria2 under DNSTT: FakePacketConn over pipes, deadlines
+	// are no-ops) nothing wakes it, so tr.Close() deadlocked
+	// forever while holding the client lock — every later dial
+	// hung and only restarting the core recovered. Closing the
+	// packet conn first errors the read loop at once.
+	if c.pktConn != nil {
+		c.pktConn.Close()
+	}
+	if c.tr != nil {
+		c.tr.Close()
+	}
 	c.conn = nil
 	c.tr = nil
 	c.pktConn = nil
@@ -118,6 +133,11 @@ func (c *client) dial(ctx context.Context) error {
 		// keepalive period: idle must stay idle (no traffic
 		// when nothing is open), the server side matches at
 		// 120s. Effective idle timeout is the min of both.
+		// NOTE: ChromeParrot pins the advertised idle timeout
+		// to Chrome's 30s inside quic-go, overriding this; the
+		// DNSTT path therefore also sets disableChromeParrot
+		// (app quicParams for Hysteria2+DNSTT entries, where
+		// the fingerprint is invisible inside the tunnel).
 		quicConfig.MaxIdleTimeout = 120 * time.Second
 	}
 	// KeepAlivePeriod stays 0 (disabled) on purpose, see above.

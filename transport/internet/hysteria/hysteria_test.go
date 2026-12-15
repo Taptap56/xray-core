@@ -163,3 +163,59 @@ func TestDatagram(t *testing.T) {
 
 	cancel()
 }
+
+// blockingPacketConn mimics the dialerProxy packet conn
+// (FakePacketConn over pipes): ReadFrom blocks until Close, and
+// deadlines are no-ops.
+type blockingPacketConn struct {
+	done chan struct{}
+}
+
+func (c *blockingPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	<-c.done
+	return 0, nil, net.ErrClosed
+}
+func (c *blockingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	return len(p), nil
+}
+func (c *blockingPacketConn) Close() error {
+	select {
+	case <-c.done:
+	default:
+		close(c.done)
+	}
+	return nil
+}
+func (c *blockingPacketConn) LocalAddr() net.Addr { return &net.UDPAddr{} }
+func (c *blockingPacketConn) SetDeadline(t time.Time) error {
+	return nil
+}
+func (c *blockingPacketConn) SetReadDeadline(t time.Time) error {
+	return nil
+}
+func (c *blockingPacketConn) SetWriteDeadline(t time.Time) error {
+	return nil
+}
+
+// Regression: client.close() used to call tr.Close() before
+// pktConn.Close(). Transport.Close waits for its listen loop,
+// blocked in ReadFrom on a packet conn whose deadlines are
+// no-ops (Hysteria2 under DNSTT), so close deadlocked holding
+// the client lock and every later dial hung.
+func TestClientCloseDoesNotDeadlockOnBlockingPacketConn(t *testing.T) {
+	pktConn := &blockingPacketConn{done: make(chan struct{})}
+	c := &client{
+		tr:      &quic.Transport{Conn: pktConn},
+		pktConn: pktConn,
+	}
+	done := make(chan struct{})
+	go func() {
+		c.close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("client.close() deadlocked on blocking packet conn")
+	}
+}
