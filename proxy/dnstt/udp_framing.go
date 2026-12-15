@@ -6,12 +6,13 @@ import (
 	"encoding/binary"
 	"io"
 	stdnet "net"
+	"sync"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/transport"
 )
@@ -26,6 +27,15 @@ import (
 // (zone hy2.mdns2.taptapapp.my.id) that turns the framed stream back
 // into UDP datagrams to the Hysteria2 server. One stream = one UDP
 // session; stream close ends the session.
+//
+// Fail-fast (2026-12-15): a framing error in EITHER direction tears
+// the whole session down at once — the DNSTT stream is closed, the
+// link writer (the QUIC packet conn's read side) is closed so QUIC
+// sees the failure immediately instead of blackholing until its
+// idle timeout, and the link reader is interrupted so the uplink
+// goroutine cannot leak blocked on a dead session. The next dial
+// then opens a fresh stream (DialContext retries once after
+// dropping a dead session).
 
 const maxFramedPacket = 65535
 
@@ -62,10 +72,24 @@ func readFramedPacket(r io.Reader) (*buf.Buffer, error) {
 }
 
 // processUDP handles a UDP destination by framing datagrams over one
-// DNSTT stream to the server's fixed port (the framing relay).
+// DNSTT stream to the server's fixed port (the framing relay). It
+// uses the dedicated single-session framing dialer (see
+// Client.udpDialer): one stream is the whole session, so parallel
+// sessions would only split the KCP window and multiply idle polls.
 func (c *Client) processUDP(ctx context.Context, link *transport.Link, destination net.Destination) error {
-	stream, err := c.dnsttDial.DialContext(ctx, "tcp", destination.NetAddr())
+	dialer, err := c.udpDialer()
 	if err != nil {
+		return err
+	}
+	stream, err := dialer.DialContext(ctx, "tcp", destination.NetAddr())
+	if err != nil {
+		// The link is the QUIC packet conn: closing its writer
+		// makes the failed dial visible to QUIC at once instead
+		// of leaving it sending into a session that never opened.
+		if closer, ok := link.Writer.(io.Closer); ok {
+			_ = closer.Close()
+		}
+		common.Interrupt(link.Reader)
 		return errors.New("dnstt: open stream to ", destination).Base(err)
 	}
 	defer stream.Close()
@@ -81,11 +105,28 @@ func processUDPStream(ctx context.Context, link *transport.Link, stream stdnet.C
 		cancel()
 	}, timeouts.ConnectionIdle)
 
-	// Unblock the downlink reader when the context ends (idle timer
-	// or uplink failure); the caller closes the link side.
+	// teardown ends the session in both directions, exactly once:
+	// cancel (idle timer / caller), close the DNSTT stream
+	// (unblocks the downlink reader and any blocked uplink write),
+	// close the link writer so the QUIC packet conn reads an error
+	// now rather than after its idle timeout, and interrupt the
+	// link reader so the uplink goroutine cannot stay blocked on
+	// a session that is already gone.
+	var teardownOnce sync.Once
+	teardown := func() {
+		teardownOnce.Do(func() {
+			cancel()
+			_ = stream.Close()
+			if closer, ok := link.Writer.(io.Closer); ok {
+				_ = closer.Close()
+			}
+			common.Interrupt(link.Reader)
+		})
+	}
+	// Idle timeout or caller cancellation tears down too.
 	go func() {
 		<-ctx.Done()
-		stream.Close()
+		teardown()
 	}()
 
 	requestFunc := func() error {
@@ -130,9 +171,17 @@ func processUDPStream(ctx context.Context, link *transport.Link, stream stdnet.C
 		}
 	}
 
-	responseDonePost := task.OnSuccess(responseFunc, task.Close(link.Writer))
-	if err := task.Run(ctx, requestFunc, responseDonePost); err != nil {
-		return errors.New("dnstt: UDP connection ends").Base(err)
+	// Whichever direction ends first (error or clean close) tears
+	// down the other; both goroutines are waited for, so neither
+	// leaks past the session.
+	errCh := make(chan error, 2)
+	go func() { errCh <- requestFunc() }()
+	go func() { errCh <- responseFunc() }()
+	firstErr := <-errCh
+	teardown()
+	<-errCh
+	if firstErr != nil {
+		return errors.New("dnstt: UDP connection ends").Base(firstErr)
 	}
 	return nil
 }

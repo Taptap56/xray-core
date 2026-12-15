@@ -11,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func TestFramedPacketRoundTrip(t *testing.T) {
@@ -82,28 +83,35 @@ func TestFramedPacketOversizeAndTruncated(t *testing.T) {
 	}
 }
 
-func TestProcessUDPStreamBothDirections(t *testing.T) {
-	client, relay := stdnet.Pipe()
-	defer relay.Close()
+func framingTestLink() (link *transport.Link, upWriter *pipe.Writer, downReader *pipe.Reader) {
+	upReader, upW := pipe.New()
+	downR, downWriter := pipe.New()
+	return &transport.Link{Reader: upReader, Writer: downWriter}, upW, downR
+}
 
-	up := &buf.MultiBufferContainer{}
-	down := &buf.MultiBufferContainer{}
-	link := &transport.Link{Reader: up, Writer: down}
-	destination := net.UDPDestination(net.ParseAddress("43.163.110.196"), 36713)
-	timeouts := policy.Timeout{
+func framingTimeouts() policy.Timeout {
+	return policy.Timeout{
 		ConnectionIdle: 10 * time.Second,
 		UplinkOnly:     time.Second,
 		DownlinkOnly:   time.Second,
 	}
+}
+
+func TestProcessUDPStreamBothDirections(t *testing.T) {
+	client, relay := stdnet.Pipe()
+	defer relay.Close()
+
+	link, upWriter, downReader := framingTestLink()
+	destination := net.UDPDestination(net.ParseAddress("43.163.110.196"), 36713)
 
 	done := make(chan error, 1)
 	go func() {
-		done <- processUDPStream(context.Background(), link, client, destination, timeouts)
+		done <- processUDPStream(context.Background(), link, client, destination, framingTimeouts())
 	}()
 
 	// Uplink: one datagram in, one framed packet on the wire.
 	packet := bytes.Repeat([]byte{0x5A}, 1200)
-	if err := up.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(packet)}); err != nil {
+	if err := upWriter.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes(packet)}); err != nil {
 		t.Fatal(err)
 	}
 	relay.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -120,7 +128,7 @@ func TestProcessUDPStreamBothDirections(t *testing.T) {
 	if err := writeFramedPacket(relay, reply); err != nil {
 		t.Fatal(err)
 	}
-	mb, err := down.ReadMultiBuffer()
+	mb, err := downReader.ReadMultiBuffer()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,5 +149,69 @@ func TestProcessUDPStreamBothDirections(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("processUDPStream did not return after stream close")
+	}
+}
+
+// Fail-fast, downlink first: the DNSTT stream dies while the uplink
+// is idle. The link writer (QUIC packet conn read side) must be
+// closed and the link reader interrupted, so QUIC learns at once
+// and no goroutine stays blocked.
+func TestProcessUDPStreamFailFastDownlink(t *testing.T) {
+	client, relay := stdnet.Pipe()
+	link, upWriter, downReader := framingTestLink()
+	destination := net.UDPDestination(net.ParseAddress("43.163.110.196"), 36713)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- processUDPStream(context.Background(), link, client, destination, framingTimeouts())
+	}()
+
+	relay.Close() // DNSTT stream dies, uplink idle
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error after stream close")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("processUDPStream did not fail fast after stream close")
+	}
+	// Writer closed: QUIC side reads EOF/error, not a blackhole.
+	if _, err := downReader.ReadMultiBuffer(); err == nil {
+		t.Fatal("downlink reader should error after fail-fast teardown")
+	}
+	// Reader interrupted: uplink writes fail instead of queueing
+	// into a dead session.
+	if err := upWriter.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("x"))}); err == nil {
+		t.Fatal("uplink writer should error after fail-fast teardown")
+	}
+}
+
+// Fail-fast, uplink first: the QUIC side goes away (uplink pipe
+// closed) while the downlink is idle. The stream and the link
+// writer must be closed so the relay session ends too.
+func TestProcessUDPStreamFailFastUplink(t *testing.T) {
+	client, relay := stdnet.Pipe()
+	defer relay.Close()
+	link, upWriter, downReader := framingTestLink()
+	destination := net.UDPDestination(net.ParseAddress("43.163.110.196"), 36713)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- processUDPStream(context.Background(), link, client, destination, framingTimeouts())
+	}()
+
+	upWriter.Close() // QUIC packet conn closed
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("processUDPStream did not fail fast after uplink close")
+	}
+	if _, err := downReader.ReadMultiBuffer(); err == nil {
+		t.Fatal("downlink reader should error after fail-fast teardown")
+	}
+	// Stream closed: relay side reads EOF.
+	relay.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := readFramedPacket(relay); err == nil {
+		t.Fatal("relay should see stream close after uplink fail-fast")
 	}
 }

@@ -111,11 +111,16 @@ func (c *client) dial(ctx context.Context) error {
 		quicConfig.MaxConnectionReceiveWindow = 8388608 * 5 / 2
 	}
 	if quicParams.MaxIdleTimeout == 0 {
-		quicConfig.MaxIdleTimeout = 30 * time.Second
+		// 120s (was 30s): over DNSTT a path stall of ~40s used
+		// to kill the QUIC connection ("timeout: no recent
+		// network activity") and force a full redial; a longer
+		// idle timeout rides out the stall. Deliberately NO
+		// keepalive period: idle must stay idle (no traffic
+		// when nothing is open), the server side matches at
+		// 120s. Effective idle timeout is the min of both.
+		quicConfig.MaxIdleTimeout = 120 * time.Second
 	}
-	// if quicParams.KeepAlivePeriod == 0 {
-	// 	quicConfig.KeepAlivePeriod = 10 * time.Second
-	// }
+	// KeepAlivePeriod stays 0 (disabled) on purpose, see above.
 
 	var pktConn net.PacketConn
 	var udpAddr net.Addr

@@ -22,6 +22,7 @@ package dnstt
 
 import (
 	"context"
+	"sync"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -54,6 +55,41 @@ type Client struct {
 	policyManager policy.Manager
 
 	dnsttDial *dnstt.Dialer
+
+	// udpDial is the dedicated dialer for UDP framing
+	// (Hysteria2 under DNSTT), created lazily by udpDialer.
+	udpMu   sync.Mutex
+	udpDial *dnstt.Dialer
+}
+
+// udpDialer returns the dialer for UDP framing destinations. A
+// framed UDP session is exactly ONE DNSTT stream, so it always
+// uses a single DNSTT session with the full KCP window: parallel
+// sessions (the entry's "sessions=N" tuning, meant for many TCP
+// streams) would split the window across sessions the single
+// stream can never use and multiply idle polling by N. The
+// tuning's other keys still apply; only "sessions" is forced to
+// 1 on this path, and that is logged when it overrides a value.
+func (c *Client) udpDialer() (*dnstt.Dialer, error) {
+	c.udpMu.Lock()
+	defer c.udpMu.Unlock()
+	if c.udpDial != nil {
+		return c.udpDial, nil
+	}
+	if outboundSessions(c.config.RecordType) == 1 {
+		// Already a single session with the full window; share it.
+		c.udpDial = c.dnsttDial
+		return c.udpDial, nil
+	}
+	if _, t := dnstt.SplitTuning(c.config.RecordType); t.Sessions > 1 {
+		errors.LogInfo(context.Background(), "dnstt: UDP framing uses 1 session with full KCP window; tuning sessions=", t.Sessions, " applies to TCP streams only")
+	}
+	dialer, err := dnstt.NewDialerWithSessions(c.config.Ns, c.config.Pubkey, c.config.Resolver, int(c.config.KcpWindow), c.config.RecordType, 1)
+	if err != nil {
+		return nil, errors.New("dnstt: invalid settings").Base(err)
+	}
+	c.udpDial = dialer
+	return dialer, nil
 }
 
 // dnsttOutboundSessions is the number of parallel DNSTT sessions the
@@ -93,6 +129,12 @@ func NewClient(ctx context.Context, config *Config) (*Client, error) {
 
 // Close releases the shared DNSTT session and its UDP socket.
 func (c *Client) Close() error {
+	c.udpMu.Lock()
+	udpDial := c.udpDial
+	c.udpMu.Unlock()
+	if udpDial != nil && udpDial != c.dnsttDial {
+		_ = udpDial.Close()
+	}
 	if c.dnsttDial != nil {
 		return c.dnsttDial.Close()
 	}

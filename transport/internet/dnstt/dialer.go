@@ -273,10 +273,26 @@ func (d *Dialer) EnsureSession(ctx context.Context) error {
 // ctx-aware, so it runs in a goroutine: if ctx ends first, DialContext
 // returns ctx.Err() and the establishment keeps running in the
 // background (a later Dial reuses the session it establishes).
+//
+// If opening a stream fails, the (probably dead) session is dropped
+// and the dial is retried ONCE on a fresh session, so a session that
+// died while idle (path stall, server restart) heals inside the same
+// dial instead of failing the connection that discovered it.
 func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	if network != "" && network != "tcp" {
 		return nil, errors.New("dnstt: only tcp is supported, got ", network)
 	}
+	conn, err := d.dialOnce(ctx)
+	if err == nil {
+		return conn, nil
+	}
+	if ctx.Err() != nil {
+		return nil, err
+	}
+	return d.dialOnce(ctx)
+}
+
+func (d *Dialer) dialOnce(ctx context.Context) (net.Conn, error) {
 	type sessResult struct {
 		sess *Session
 		err  error
@@ -309,6 +325,12 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 	}()
 	select {
 	case <-ctx.Done():
+		// Do not leak a stream that opens after the caller gave up.
+		go func() {
+			if r := <-ch; r.conn != nil {
+				_ = r.conn.Close()
+			}
+		}()
 		return nil, ctx.Err()
 	case r := <-ch:
 		if r.err != nil {
