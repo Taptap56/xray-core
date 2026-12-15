@@ -141,6 +141,18 @@ func (c *client) dial(ctx context.Context) error {
 		quicConfig.MaxIdleTimeout = 120 * time.Second
 	}
 	// KeepAlivePeriod stays 0 (disabled) on purpose, see above.
+	if quicParams.DisableChromeParrot && quicParams.MaxIdleTimeout == 120 {
+		// TAPTAP-FORK (Hy2+DNSTT r3, 2026-12-15): the app marks
+		// Hysteria2-under-DNSTT entries with disableChromeParrot
+		// + maxIdleTimeout=120 (direct Hysteria2 never sets
+		// either). On that path the QUIC handshake rides a fresh
+		// DNSTT session over XL DNS; quic-go's default 5s
+		// handshake idle timeout aborted redials (and list delay
+		// tests, which build a whole new session) while the
+		// tunnel was still coming up. 15s rides out the DNSTT
+		// handshake without touching direct Hysteria2.
+		quicConfig.HandshakeIdleTimeout = 15 * time.Second
+	}
 
 	var pktConn net.PacketConn
 	var udpAddr net.Addr
