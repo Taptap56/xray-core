@@ -70,6 +70,19 @@ type Dialer struct {
 	// session in round-robin order. nil/empty = single session.
 	extras []*extraSlot
 	rr     uint32
+
+	// streamBuf overrides the smux per-stream buffer of sessions this
+	// dialer establishes (0 = default 1 MiB). Set before first use.
+	streamBuf int
+}
+
+// SetStreamBuffer sets the smux per-stream receive buffer (bytes) for
+// sessions established from now on. r4 UDP lanes use a small value so
+// the server cannot park megabytes of datagrams inside one stream.
+func (d *Dialer) SetStreamBuffer(n int) {
+	d.mu.Lock()
+	d.streamBuf = n
+	d.mu.Unlock()
 }
 
 // extraSlot is one additional parallel session. Guarded by Dialer.mu.
@@ -730,12 +743,16 @@ func (d *Dialer) establishOne(recordType string, probing bool) (*Session, net.Pa
 	if err != nil {
 		return nil, nil, err
 	}
+	d.mu.Lock()
+	streamBuf := d.streamBuf
+	d.mu.Unlock()
 	sess, err := NewSession(pc, remote, SessionConfig{
 		Domain:       d.ns,
 		Pubkey:       pubkey,
 		KCPWindow:    d.kcpWindow,
 		RecordType:   recordType,
 		ReplyTimeout: handshakeReplyTimeout(spec, recordType, probing),
+		StreamBuffer: streamBuf,
 	})
 	if err != nil {
 		_ = pc.Close()

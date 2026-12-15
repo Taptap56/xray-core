@@ -51,6 +51,11 @@ type SessionConfig struct {
 	// 8 s where 1FTunnel passes -reply-timeout 8s (UDP +
 	// AAAA/SVCB/HTTPS) and for every AUTO-probe attempt.
 	ReplyTimeout time.Duration
+	// StreamBuffer is the smux per-stream receive buffer in bytes
+	// (0 = 1 MiB). It is also how much the PEER may have in flight
+	// on one stream, so a small value bounds the standing queue of
+	// a datagram-carrying stream (r4 UDP lanes).
+	StreamBuffer int
 }
 
 // Session is one shared DNSTT tunnel session.
@@ -183,6 +188,9 @@ func NewSession(transport net.PacketConn, remote net.Addr, cfg SessionConfig) (*
 	smuxConfig.Version = 2
 	smuxConfig.KeepAliveTimeout = 2 * time.Minute
 	smuxConfig.MaxStreamBuffer = 1 * 1024 * 1024
+	if cfg.StreamBuffer > 0 {
+		smuxConfig.MaxStreamBuffer = cfg.StreamBuffer
+	}
 	sess, err := smux.Client(noiseConn, smuxConfig)
 	if err != nil {
 		_ = noiseConn.Close()

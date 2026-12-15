@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // v7-fix19: optional per-entry tuning, carried after the record type
@@ -31,6 +32,14 @@ import (
 //	          0 = fix20 behaviour. ACKs compete with upload data
 //	          for query slots, so immediate ACKs clock the peer's
 //	          window sooner at the cost of more, smaller queries.
+//	lanes     (r4, Hysteria2-under-DNSTT only) parallel DNSTT sessions
+//	          that carry ONE QUIC connection's datagrams (1..4, 0/1 =
+//	          single framed stream like r3). The entry's KCP window is
+//	          the TOTAL budget, split per lane. Ignored by TCP outbounds.
+//	qms       (r4, Hysteria2-under-DNSTT only) sojourn target in ms of
+//	          the datagram queue in front of each framed stream
+//	          (20..1000, 0 = 100). A datagram that waited longer is
+//	          dropped so QUIC sees loss instead of unbounded delay.
 type Tuning struct {
 	EDNS       int
 	NoDelay    int
@@ -40,6 +49,8 @@ type Tuning struct {
 	Queue      int
 	Sessions   int // 0 = caller's default
 	ACKNoDelay int
+	Lanes      int // r4: 0 = 1 lane (legacy single framed stream)
+	QueueMS    int // r4: 0 = 100 ms
 }
 
 // DefaultTuning is the fix18 behaviour plus acknodelay=1 (fix21).
@@ -100,6 +111,10 @@ func SplitTuning(s string) (string, Tuning) {
 			if n == 0 || n == 1 {
 				t.ACKNoDelay = n
 			}
+		case "lanes":
+			t.Lanes = clampInt(n, 1, MaxLanes)
+		case "qms":
+			t.QueueMS = clampInt(n, 20, 1000)
 		}
 	}
 	return base, t
@@ -121,6 +136,29 @@ func currentTuning() Tuning {
 	tuneMu.RLock()
 	defer tuneMu.RUnlock()
 	return curTuned
+}
+
+// MaxLanes bounds the parallel framed-stream lanes of one QUIC connection.
+const MaxLanes = 4
+
+// CurrentTuning returns the active tuning (read-only copy) for callers
+// outside this package (proxy/dnstt UDP framing).
+func CurrentTuning() Tuning { return currentTuning() }
+
+// LaneCount is the number of UDP-framing lanes in effect (>= 1).
+func (t Tuning) LaneCount() int {
+	if t.Lanes < 1 {
+		return 1
+	}
+	return t.Lanes
+}
+
+// QueueTarget is the datagram sojourn target in effect.
+func (t Tuning) QueueTarget() time.Duration {
+	if t.QueueMS <= 0 {
+		return 100 * time.Millisecond
+	}
+	return time.Duration(t.QueueMS) * time.Millisecond
 }
 
 // queueSize is the packet queue capacity in effect.

@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/dnstt"
 )
 
 // UDP framing over a DNSTT stream (Hysteria2 under DNSTT, no VLESS).
@@ -77,6 +78,12 @@ func readFramedPacket(r io.Reader) (*buf.Buffer, error) {
 // Client.udpDialer): one stream is the whole session, so parallel
 // sessions would only split the KCP window and multiply idle polls.
 func (c *Client) processUDP(ctx context.Context, link *transport.Link, destination net.Destination) error {
+	// r4: tuning "lanes=N" (N>1) spreads one QUIC connection over N
+	// DNSTT sessions (udp_bundle.go); 1 keeps the single framed
+	// stream, now with a bounded queue (udp_queue.go).
+	if n := dnstt.CurrentTuning().LaneCount(); n > 1 {
+		return c.processUDPBundle(ctx, link, destination, n)
+	}
 	dialer, err := c.udpDialer()
 	if err != nil {
 		return err
@@ -129,29 +136,31 @@ func processUDPStream(ctx context.Context, link *transport.Link, stream stdnet.C
 		teardown()
 	}()
 
+	// r4: the link reader no longer writes to the stream directly. It
+	// feeds a bounded queue (sojourn-drop, see udp_queue.go) and a
+	// separate writer drains it, so a slow DNS path becomes datagram
+	// loss for QUIC instead of an ever-growing hidden queue.
+	q := newUpQueue(udpUpQueueBytes, dnstt.CurrentTuning().QueueTarget())
+
 	requestFunc := func() error {
 		defer timer.SetTimeout(timeouts.DownlinkOnly)
-		writer := bufio.NewWriter(stream)
 		for {
 			mb, err := link.Reader.ReadMultiBuffer()
 			if err != nil {
 				return err
 			}
 			for _, b := range mb {
-				if b.IsEmpty() {
-					continue
-				}
-				if err := writeFramedPacket(writer, b.Bytes()); err != nil {
-					buf.ReleaseMulti(mb)
-					return err
+				if !b.IsEmpty() {
+					q.push(b.Bytes())
 				}
 			}
 			buf.ReleaseMulti(mb)
-			if err := writer.Flush(); err != nil {
-				return err
-			}
 			timer.Update()
 		}
+	}
+
+	writerFunc := func() error {
+		return pumpUp(stream, q, ctx.Done(), func(int) { timer.Update() })
 	}
 
 	responseFunc := func() error {
@@ -171,15 +180,20 @@ func processUDPStream(ctx context.Context, link *transport.Link, stream stdnet.C
 		}
 	}
 
-	// Whichever direction ends first (error or clean close) tears
-	// down the other; both goroutines are waited for, so neither
-	// leaks past the session.
-	errCh := make(chan error, 2)
+	// Whichever goroutine ends first (error or clean close) tears
+	// down the others; all three are waited for, so none leaks past
+	// the session.
+	errCh := make(chan error, 3)
 	go func() { errCh <- requestFunc() }()
+	go func() { errCh <- writerFunc() }()
 	go func() { errCh <- responseFunc() }()
 	firstErr := <-errCh
 	teardown()
 	<-errCh
+	<-errCh
+	if d, a := q.dropFull.Load(), q.dropAge.Load(); d+a > 0 {
+		errors.LogInfo(ctx, "dnstt: UDP uplink drops full=", d, " aged=", a)
+	}
 	if firstErr != nil {
 		return errors.New("dnstt: UDP connection ends").Base(firstErr)
 	}
