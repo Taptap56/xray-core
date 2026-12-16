@@ -44,7 +44,8 @@ type SessionConfig struct {
 	MTU       int    // 0 = computed from the domain (DNSTT client formula)
 	// RecordType: "", "otomatis", "txt" = TXT; "null" = NULL;
 	// "1f"/"svcb" = SVCB (TYPE 64); "https"/"1ft2" = HTTPS
-	// (TYPE 65). Anything else is rejected by NewSession.
+	// (TYPE 65); "aaaa" = AAAA (TYPE 28, eksperimen). Anything
+	// else is rejected by NewSession.
 	RecordType string
 	// ReplyTimeout bounds the Noise-handshake wait for this
 	// session attempt. 0 means the legacy 60 s. The dialer sets
@@ -87,7 +88,8 @@ func dnsNameCapacity(domain Name) int {
 // map to TYPE 65 (HTTPS): decompile 1FTunnel v0.7.23 membuktikan
 // 1F/1FT2 hanya label tampilan — yang ada SVCB dan HTTPS.
 // (Port dari sing-box/mihomo fork, TB v1.0.120, TaptapApp-Go
-// v1.0.16/v1.0.25.)
+// v1.0.16/v1.0.25.) "aaaa" maps to TYPE 28 (AAAA, eksperimen
+// SlowDNS; eksplisit saja, tidak masuk tangga AUTO).
 func recordTypeCode(recordType string) (uint16, error) {
 	switch strings.ToLower(strings.TrimSpace(recordType)) {
 	case "", "otomatis", "auto", "txt":
@@ -98,8 +100,10 @@ func recordTypeCode(recordType string) (uint16, error) {
 		return RRTypeSVCB, nil
 	case "https", "1ft2":
 		return RRTypeHTTPS, nil
+	case "aaaa":
+		return RRTypeAAAA, nil
 	default:
-		return 0, fmt.Errorf("slowdns: unsupported record type %q (want txt, null, 1f, https or 1ft2)", recordType)
+		return 0, fmt.Errorf("slowdns: unsupported record type %q (want txt, null, 1f, https, 1ft2 or aaaa)", recordType)
 	}
 }
 
@@ -136,7 +140,8 @@ func NewSession(transport net.PacketConn, remote net.Addr, cfg SessionConfig) (*
 	// SVCB (TYPE 64) untuk 1F, HTTPS (TYPE 65) untuk 1FT2
 	// (decompile 1FTunnel v0.7.23: 1F/1FT2 hanya label tampilan;
 	// yang ada SVCB dan HTTPS — port dari sing-box/mihomo fork,
-	// TB v1.0.120, TaptapApp-Go v1.0.16/v1.0.25).
+	// TB v1.0.120, TaptapApp-Go v1.0.16/v1.0.25), AAAA
+	// (TYPE 28) untuk eksperimen "aaaa".
 	recordType, err := recordTypeCode(cfg.RecordType)
 	if err != nil {
 		return nil, err

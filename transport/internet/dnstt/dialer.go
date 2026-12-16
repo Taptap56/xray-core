@@ -106,8 +106,8 @@ func NewDialer(ns, pubkeyHex, resolver string, kcpWindow int) (*Dialer, error) {
 }
 
 // NewDialerWithRecordType is NewDialer with an explicit DNS record
-// type ("txt", "null", "1f"/"svcb" or "https"/"1ft2"; anything else
-// is rejected at session time by recordTypeCode).
+// type ("txt", "null", "1f"/"svcb", "https"/"1ft2" or "aaaa";
+// anything else is rejected at session time by recordTypeCode).
 func NewDialerWithRecordType(ns, pubkeyHex, resolver string, kcpWindow int, recordType string) (*Dialer, error) {
 	// v7-fix19: "<type>;key=value;..." carries optional tuning (see
 	// tuning.go); a plain type string leaves the defaults.
@@ -604,10 +604,10 @@ func handshakeReplyTimeout(spec resolverSpec, recordType string, probing bool) t
 		return legacyHandshakeTimeout
 	}
 	code, err := recordTypeCode(recordType)
-	// 1FTunnel's set is {AAAA, SVCB, HTTPS}; AAAA is unreachable
-	// here because the fork rejects it as a carrier (see
-	// recordTypeCode), so the effective set is {SVCB, HTTPS}.
-	if err == nil && (code == RRTypeSVCB || code == RRTypeHTTPS) {
+	// 1FTunnel's set is {AAAA, SVCB, HTTPS}; AAAA is an
+	// explicit-only experiment in this fork (not in the AUTO
+	// ladder), but it takes the same 8 s bound.
+	if err == nil && (code == RRTypeAAAA || code == RRTypeSVCB || code == RRTypeHTTPS) {
 		return autoProbeTimeout
 	}
 	return legacyHandshakeTimeout
@@ -619,13 +619,15 @@ func handshakeReplyTimeout(spec resolverSpec, recordType string, probing bool) t
 // (TXT/NULL/SVCB/HTTPS): the typed-resolver ladder f6271d is
 // NULL, TXT, SVCB, AAAA, NS, CNAME, MX, SRV, A, HTTPS; the
 // auto-resolver ladder f6272e is SVCB, AAAA, HTTPS, A, NULL, TXT,
-// NS, CNAME, MX, SRV. NS/CNAME/MX/SRV/A/AAAA are not probed: the
+// NS, CNAME, MX, SRV. NS/CNAME/MX/SRV/A are not probed: the
 // fork has no downstream decoder for those carriers (stock dnstt
 // answers TXT only; the AutoSC server's RDATA encoding for them is
-// unverified). Which ladder applies is read off the resolver
-// string: a comma-separated list is only produced by operator
-// discovery (the app's "auto"), a typed resolver is a single
-// value. The remembered working type (fresh within autoMemoryTTL)
+// unverified). AAAA now has a decoder but stays explicit-only
+// (eksperimen SlowDNS, belum masuk AUTO). Which ladder applies
+// is read off the resolver string: a comma-separated list is
+// only produced by operator discovery (the app's "auto"), a
+// typed resolver is a single value. The remembered working
+// type (fresh within autoMemoryTTL)
 // goes first; a stale one goes second, after the ladder's first
 // type — the same rule 1FTunnel applies.
 func (d *Dialer) autoCandidateOrder() []string {

@@ -75,7 +75,8 @@ type DNSPacketConn struct {
 	domain   Name
 	// recordType is the DNS RR type for tunnel queries/responses
 	// (TXT default, NULL for servers that only answer NULL,
-	// SVCB/TYPE 64 for 1F, HTTPS/TYPE 65 for 1FT2).
+	// SVCB/TYPE 64 for 1F, HTTPS/TYPE 65 for 1FT2,
+	// AAAA/TYPE 28 for the AAAA experiment).
 	recordType uint16
 	// Sending on pollChan permits sendLoop to send an empty polling query.
 	// sendLoop also does its own polling according to a time schedule.
@@ -95,14 +96,14 @@ func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain Name) *DNS
 }
 
 // NewDNSPacketConnWithRecordType is NewDNSPacketConn with an explicit
-// record type (RRTypeTXT, RRTypeNULL, RRTypeSVCB or RRTypeHTTPS;
-// anything else falls back to TXT).
+// record type (RRTypeTXT, RRTypeNULL, RRTypeSVCB, RRTypeHTTPS or
+// RRTypeAAAA; anything else falls back to TXT).
 // (1F/1FT2: SVCB/HTTPS diterima — port dari sing-box/mihomo fork,
 // TB v1.0.120, TaptapApp-Go v1.0.16. Sebelumnya hanya NULL yang
 // lolos; 64/65 diam-diam jatuh ke TXT, jadi query HTTPS/SVCB
 // tidak pernah terkirim.)
 func NewDNSPacketConnWithRecordType(transport net.PacketConn, addr net.Addr, domain Name, recordType uint16) *DNSPacketConn {
-	if recordType != RRTypeNULL && recordType != RRTypeHTTPS && recordType != RRTypeSVCB {
+	if recordType != RRTypeNULL && recordType != RRTypeHTTPS && recordType != RRTypeSVCB && recordType != RRTypeAAAA {
 		recordType = RRTypeTXT
 	}
 	// Generate a new random ClientID.
@@ -133,7 +134,10 @@ func NewDNSPacketConnWithRecordType(transport net.PacketConn, addr net.Addr, dom
 // payload is the DNSTT payload carried in the 0xff00 SvcParam value
 // of the HTTPS/SVCB RDATA (see DecodeRDataHTTPS; an HTTPS/SVCB
 // record without that param, or with a value that parses as
-// neither segment shape, is not tunnel data and is rejected). It
+// neither segment shape, is not tunnel data and is rejected). For
+// AAAA, the payload is split over one or more AAAA answers (see
+// DecodeRDataAAAA; answers may be shuffled by a resolver and are
+// reassembled by index — a malformed set is rejected whole). It
 // returns nil if the message doesn't pass format checks, or if the
 // name in its Question entry is not a subdomain of domain.
 // (1F/1FT2: cabang HTTPS/SVCB — port dari sing-box/mihomo fork,
@@ -145,6 +149,27 @@ func dnsResponsePayload(resp *Message, domain Name, recordType uint16) []byte {
 	}
 	if resp.Flags&0x000f != RcodeNoError {
 		return nil
+	}
+
+	if recordType == RRTypeAAAA {
+		// AAAA is the one carrier whose payload spans many
+		// answers, so it cannot go through the single-answer
+		// check below. Every answer must carry the tunnel
+		// name; DecodeRDataAAAA validates type, RDATA length,
+		// contiguous indexes and total vs capacity.
+		if len(resp.Answer) == 0 {
+			return nil
+		}
+		for _, answer := range resp.Answer {
+			if _, ok := answer.Name.TrimSuffix(domain); !ok {
+				return nil
+			}
+		}
+		payload, err := DecodeRDataAAAA(resp.Answer)
+		if err != nil {
+			return nil
+		}
+		return payload
 	}
 
 	if len(resp.Answer) != 1 {

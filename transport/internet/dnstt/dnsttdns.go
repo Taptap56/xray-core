@@ -65,6 +65,15 @@ const (
 	// 1F = SVCB. RDATA SVCB sama bentuknya dengan HTTPS
 	// (SvcPriority + TargetName + SvcParam 0xff00).
 	RRTypeSVCB = 64
+	// https://www.rfc-editor.org/rfc/rfc3596 (AAAA, TYPE 28).
+	// Tipe eksperimen SlowDNS: downstream payload P (rangkaian
+	// segmen length-prefixed yang sama seperti HTTPS/TH) dipecah
+	// server ke banyak record AAAA, tiap RDATA 16 byte:
+	// record indeks 0 = [0][u16BE total panjang P][13 byte
+	// pertama P], record indeks i>0 = [i][15 byte P berikutnya],
+	// padding nol di record terakhir. P kosong = satu record
+	// indeks 0 dengan total 0. Lihat DecodeRDataAAAA.
+	RRTypeAAAA = 28
 	// https://tools.ietf.org/html/rfc6891#section-6.1.1
 	RRTypeOPT = 41
 
@@ -728,4 +737,107 @@ func DecodeRDataHTTPS(p []byte) ([]byte, error) {
 // SVCB branch reads as SVCB.
 func DecodeRDataSVCB(p []byte) ([]byte, error) {
 	return DecodeRDataHTTPS(p)
+}
+
+// Kapasitas payload AAAA: record indeks 0 menampung 13 byte
+// (16 - indeks 1 - total 2), record berikutnya 15 byte
+// (16 - indeks 1). Indeks satu byte membatasi jumlah record
+// ke 256, jadi payload maksimum 13 + 255*15 = 3838 byte.
+const (
+	aaaaFirstRecordCapacity = 13
+	aaaaRecordCapacity      = 15
+	aaaaMaxRecords          = 256
+	aaaaMaxPayload          = aaaaFirstRecordCapacity + (aaaaMaxRecords-1)*aaaaRecordCapacity
+)
+
+// EncodeRDataAAAAForTest encodes a downstream payload P (the
+// length-prefixed segment stream, same as HTTPS/TH) into the
+// RDATA of the AAAA records a server would answer with, per
+// the wire spec at RRTypeAAAA: record 0 is
+// [0][u16BE total length of P][first 13 bytes of P], record
+// i>0 is [i][next 15 bytes of P], the last record is
+// zero-padded, and an empty P is a single record 0 with
+// total 0. It exists ONLY so tests (and the separate server
+// implementation, which mirrors this spec) can build answers;
+// the client itself never encodes downstream data. It returns
+// an error if P exceeds the 256-record capacity (3838 bytes).
+func EncodeRDataAAAAForTest(p []byte) ([][]byte, error) {
+	if len(p) > aaaaMaxPayload {
+		return nil, fmt.Errorf("aaaa rdata: payload %d bytes exceeds %d-record capacity %d", len(p), aaaaMaxRecords, aaaaMaxPayload)
+	}
+	n := 1
+	if len(p) > aaaaFirstRecordCapacity {
+		n += (len(p) - aaaaFirstRecordCapacity + aaaaRecordCapacity - 1) / aaaaRecordCapacity
+	}
+	records := make([][]byte, n)
+	for i := range records {
+		records[i] = make([]byte, 16)
+		records[i][0] = byte(i)
+	}
+	binary.BigEndian.PutUint16(records[0][1:3], uint16(len(p)))
+	copy(records[0][3:], p)
+	rest := p[min(len(p), aaaaFirstRecordCapacity):]
+	for i := 1; i < n; i++ {
+		copy(records[i][1:], rest)
+		rest = rest[min(len(rest), aaaaRecordCapacity):]
+	}
+	return records, nil
+}
+
+// DecodeRDataAAAA reconstructs the downstream payload P from
+// the answer RRs of an AAAA response, per the wire spec at
+// RRTypeAAAA. There must be at least one answer and every
+// answer must be an AAAA record with 16-byte RDATA. Answers
+// may arrive in any order (a resolver may shuffle them);
+// they are sorted by their index byte. Indexes must be
+// contiguous 0..n-1 with no duplicates, and the total length
+// declared in record 0 must fit the capacity of n records
+// (13 + (n-1)*15 bytes). Anything else is rejected rather
+// than misread as tunnel data. Padding bytes in the last
+// record are ignored; P is returned exactly, total bytes.
+func DecodeRDataAAAA(answers []RR) ([]byte, error) {
+	if len(answers) == 0 {
+		return nil, fmt.Errorf("aaaa rdata: no answers")
+	}
+	if len(answers) > aaaaMaxRecords {
+		return nil, fmt.Errorf("aaaa rdata: %d answers exceeds %d-record limit", len(answers), aaaaMaxRecords)
+	}
+	byIndex := make([][]byte, len(answers))
+	for _, answer := range answers {
+		if answer.Type != RRTypeAAAA {
+			return nil, fmt.Errorf("aaaa rdata: answer type %d is not AAAA (%d)", answer.Type, RRTypeAAAA)
+		}
+		if len(answer.Data) != 16 {
+			return nil, fmt.Errorf("aaaa rdata: rdata length %d, want 16", len(answer.Data))
+		}
+		index := int(answer.Data[0])
+		if index >= len(answers) {
+			// Indeks di luar 0..n-1 berarti ada indeks yang
+			// hilang di tengah (kontigu gagal).
+			return nil, fmt.Errorf("aaaa rdata: index %d out of range for %d answers (missing index)", index, len(answers))
+		}
+		if byIndex[index] != nil {
+			return nil, fmt.Errorf("aaaa rdata: duplicate index %d", index)
+		}
+		byIndex[index] = answer.Data
+	}
+	// Indeks kontigu: n record berbeda dalam 0..n-1 sudah
+	// menjamin semua slot terisi, tapi periksa eksplisit agar
+	// indeks hilang tidak pernah lolos diam-diam.
+	for i, data := range byIndex {
+		if data == nil {
+			return nil, fmt.Errorf("aaaa rdata: missing index %d", i)
+		}
+	}
+	total := int(binary.BigEndian.Uint16(byIndex[0][1:3]))
+	capacity := aaaaFirstRecordCapacity + (len(answers)-1)*aaaaRecordCapacity
+	if total > capacity {
+		return nil, fmt.Errorf("aaaa rdata: total %d exceeds capacity %d of %d records", total, capacity, len(answers))
+	}
+	p := make([]byte, 0, total)
+	p = append(p, byIndex[0][3:]...)
+	for i := 1; i < len(byIndex); i++ {
+		p = append(p, byIndex[i][1:]...)
+	}
+	return p[:total], nil
 }
